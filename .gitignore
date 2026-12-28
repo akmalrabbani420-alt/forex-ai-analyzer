@@ -1,0 +1,27 @@
+# Lingkungan Python & cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+
+# Rahasia, kredensial, & API key (JANGAN PERNAH upload ke GitHub!)
+.env
+.env.local
+.env.*.local
+.streamlit/secrets.toml
+
+# Database jurnal trading pribadi & backup lokal
+*.db
+*.sqlite
+*.sqlite3
+forex_assistant.db
+.backup_pre_upgrade/
+
+# File unggahan sementara & log lokal
+data/_uploaded_*.csv
+*.log
+.DS_Store
+Thumbs.db
