@@ -1277,6 +1277,7 @@ class PublicAPIDataFeed(DataFeed):
             csv_b.quality.warnings.append(
                 f"API Publik tidak dapat dijangkau ({api_reason}); beralih aman ke data CSV historis."
             )
+            _PUBLIC_API_CACHE[(pair, timeframe, int(limit or 0))] = (_now_utc(), csv_b)
             return csv_b
         return None
 
