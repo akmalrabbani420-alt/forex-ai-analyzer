@@ -62,10 +62,11 @@ from data_feed import (
     MT5DataFeed,
     OpenPositionInfo,
     PublicAPIDataFeed,
+    clear_data_feed_caches,
     export_mt5_history_to_csv,
 )
 from indicators import INDICATOR_EXPLANATIONS_ID, compute_indicators
-from journal import TradingJournalDB
+from journal import GitHubGistJournalSync, TradingJournalDB, parse_mt5_report_file
 from market_news import (
     CombinedRecommendation,
     MarketNewsResult,
@@ -216,6 +217,9 @@ def _init_session_state() -> None:
         "chat_history": [],
         "last_backtest": None,
         "custom_csv_files": {},
+        "broker_price_offsets": {},
+        "gist_initial_pulled": False,
+        "gist_sync_status_msg": "",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -255,7 +259,11 @@ def _build_data_feed() -> DataFeed:
     if mode == "mt5" and is_mt5_runtime_supported():
         return MT5DataFeed(max_age_hours=96.0)
     if mode == "public_api" or (mode == "mt5" and not is_mt5_runtime_supported()):
-        return PublicAPIDataFeed(max_age_hours=96.0, fallback_to_csv=True)
+        return PublicAPIDataFeed(
+            max_age_hours=96.0,
+            fallback_to_csv=True,
+            broker_price_offsets=st.session_state.get("broker_price_offsets", {}),
+        )
     return CSVDataFeed(
         data_dir=DATA_DIR,
         custom_files=st.session_state.get("custom_csv_files", {}),
@@ -586,6 +594,16 @@ def main() -> None:
         return
 
     db = TradingJournalDB(DB_PATH)
+    gist_sync = GitHubGistJournalSync()
+    if (
+        gist_sync.is_configured()
+        and gist_sync.gist_id
+        and not st.session_state.get("gist_initial_pulled", False)
+    ):
+        _, pull_msg = gist_sync.pull_from_gist(db)
+        st.session_state["gist_initial_pulled"] = True
+        st.session_state["gist_sync_status_msg"] = pull_msg
+
     ind_cfg, strat_cfg, risk_cfg, news_cfg = _get_configs()
     mt5_supported = is_mt5_runtime_supported()
     cloud_mode = is_cloud_environment()
@@ -635,7 +653,7 @@ def main() -> None:
         st.session_state["selected_pair"] = selected_pair
 
         mode_labels = {
-            "public_api": "🌐 API Publik (Yahoo Finance — Live Cloud)",
+            "public_api": "🌐 API Publik Live (Binance BTC + Yahoo Forex/XAU)",
             "csv": "📁 CSV Historis Lokal",
             "mt5": "💻 MetaTrader 5 Lokal (Read-Only)",
         }
@@ -680,6 +698,43 @@ def main() -> None:
             format_func=lambda m: refresh_map[m],
         )
         force_refresh_now = st.button("🔄 Segarkan Harga, Berita & Sinyal", width="stretch")
+        if force_refresh_now:
+            clear_data_feed_caches()
+
+        if st.session_state["data_source_mode"] == "public_api":
+            spec_sb = get_pair_spec(selected_pair)
+            cur_offsets: Dict[str, float] = dict(st.session_state.get("broker_price_offsets", {}))
+            cur_off_val = float(cur_offsets.get(selected_pair, 0.0))
+            with st.expander(
+                f"🎯 Kalibrasi Harga MT5 ({selected_pair}: {cur_off_val:+.{spec_sb.digits}f})",
+                expanded=False,
+            ):
+                st.caption(
+                    "Jika harga Cloud (mis. XAUUSD Futures Yahoo) sedikit berbeda dari chart MT5 di HP Anda, "
+                    "masukkan selisih harga (Harga MT5 − Harga Cloud) agar Entry, SL, dan TP selaras."
+                )
+                step_val = max(spec_sb.pip_size, 0.0001)
+                new_off = st.number_input(
+                    f"Selisih Harga MT5 {selected_pair}",
+                    value=cur_off_val,
+                    step=step_val,
+                    format=f"%.{spec_sb.digits}f",
+                    key=f"sb_cal_off_{selected_pair}",
+                )
+                c_cal1, c_cal2 = st.columns(2)
+                if c_cal1.button("Terapkan", key=f"btn_apply_cal_{selected_pair}", width="stretch"):
+                    if abs(new_off) > 1e-9:
+                        cur_offsets[selected_pair] = float(new_off)
+                    else:
+                        cur_offsets.pop(selected_pair, None)
+                    st.session_state["broker_price_offsets"] = cur_offsets
+                    clear_data_feed_caches()
+                    st.rerun()
+                if c_cal2.button("Reset 0", key=f"btn_reset_cal_{selected_pair}", width="stretch"):
+                    cur_offsets.pop(selected_pair, None)
+                    st.session_state["broker_price_offsets"] = cur_offsets
+                    clear_data_feed_caches()
+                    st.rerun()
 
         status_icon = "🟢" if conn_status.connected else "🔴"
         st.info(
@@ -1540,38 +1595,77 @@ def main() -> None:
                 st.dataframe(runs_df[["id", "run_at_utc", "pair", "source_name"]], width="stretch", hide_index=True)
 
     # =========================================================================
-    # 7. TRADING JOURNAL (AUTO-SYNC MT5 + EVALUASI OTOMATIS)
+    # 7. TRADING JOURNAL (BISA TANPA MT5 + AUTO-SYNC MT5 + CLOUD GIST SYNC)
     # =========================================================================
     elif page == "7. Trading Journal":
-        st.header("7. Trading Journal & Evaluasi Otomatis Histori MT5")
+        st.header("7. Trading Journal & Evaluasi Otomatis")
+        st.caption(
+            "Jurnal ini dapat diakses dan dipakai penuh 24 jam di HP maupun laptop **meskipun MetaTrader 5 sedang ditutup**."
+        )
 
-        # Auto-sync histori transaksi tertutup dari MT5 saat membuka halaman atau menekan tombol
-        sync_col1, sync_col2 = st.columns([2, 1])
-        with sync_col1:
-            sync_days = st.selectbox("Rentang Histori MT5 yang Disinkronkan", [7, 30, 90], index=1, format_func=lambda x: f"{x} Hari Terakhir")
-        with sync_col2:
-            manual_sync_btn = st.button("🔄 Sinkronkan Histori MT5 & Evaluasi Otomatis", type="primary", width="stretch")
-
-        if manual_sync_btn or not st.session_state.get("mt5_last_sync_msg"):
-            if not mt5_supported:
-                st.session_state["mt5_last_sync_msg"] = (
-                    "☁️ Mode Cloud aktif: Auto-Sync histori MT5 hanya berjalan di laptop Windows. "
-                    "Dari HP, Anda tetap dapat mencatat & mengevaluasi transaksi pada tab Catat Manual."
+        # Panel sinkronisasi: di Windows laptop tetap ada Auto-Sync MT5; di Cloud/HP tampilkan Cloud Sync tanpa blokir MT5
+        if mt5_supported:
+            sync_col1, sync_col2 = st.columns([2, 1])
+            with sync_col1:
+                sync_days = st.selectbox(
+                    "Rentang Histori MT5 yang Disinkronkan",
+                    [7, 30, 90],
+                    index=1,
+                    format_func=lambda x: f"{x} Hari Terakhir",
                 )
-            else:
+            with sync_col2:
+                manual_sync_btn = st.button(
+                    "🔄 Sinkronkan Histori MT5",
+                    type="primary",
+                    width="stretch",
+                )
+
+            if manual_sync_btn:
                 mt5_hist_reader = MT5DataFeed(max_age_hours=96.0)
                 ok_h, closed_recs, msg_h = mt5_hist_reader.get_closed_trade_history(days=int(sync_days))
                 if ok_h:
                     added_cnt, total_cnt = db.sync_mt5_closed_trades(closed_recs, feed=feed, ind_cfg=ind_cfg)
+                    extra_cloud = ""
+                    if gist_sync.is_configured():
+                        ok_p, msg_p, _ = gist_sync.push_to_gist(db)
+                        extra_cloud = f" | {msg_p}" if ok_p else f" | (Cloud Sync: {msg_p})"
                     st.session_state["mt5_last_sync_msg"] = (
-                        f"🟢 Auto-Sync MT5 aktif: {added_cnt} transaksi baru ditambahkan & dievaluasi "
-                        f"(total {total_cnt} histori ditemukan dalam {sync_days} hari terakhir)."
+                        f"🟢 Auto-Sync MT5 berhasil: {added_cnt} transaksi baru ditambahkan & dievaluasi "
+                        f"(total {total_cnt} histori ditemukan dalam {sync_days} hari terakhir).{extra_cloud}"
                     )
                 else:
-                    st.session_state["mt5_last_sync_msg"] = f"🟡 Auto-Sync MT5 belum terhubung ({msg_h})."
+                    st.session_state["mt5_last_sync_msg"] = (
+                        f"🟡 MT5 sedang tertutup/belum terhubung ({msg_h}). "
+                        "Tenang, Trading Journal tetap aktif penuh — Anda tetap bisa melihat histori tersimpan, "
+                        "mencatat/menutup trade manual dengan evaluasi otomatis, atau impor laporan MT5 di tab Sync & Impor."
+                    )
 
-        if st.session_state.get("mt5_last_sync_msg"):
-            st.info(st.session_state["mt5_last_sync_msg"])
+            if st.session_state.get("mt5_last_sync_msg"):
+                st.info(st.session_state["mt5_last_sync_msg"])
+            else:
+                st.info(
+                    "💡 Anda dapat memakai Trading Journal langsung tanpa membuka MT5. "
+                    "Jika MT5 laptop sedang terbuka, klik **Sinkronkan Histori MT5** di atas untuk menarik riwayat otomatis."
+                )
+        else:
+            if gist_sync.is_configured():
+                c_g1, c_g2 = st.columns([3, 1])
+                with c_g1:
+                    st.info(
+                        st.session_state.get("gist_sync_status_msg")
+                        or "☁️ Mode HP/Cloud aktif dengan Private GitHub Gist Sync terhubung (24 jam tanpa perlu membuka MT5)."
+                    )
+                with c_g2:
+                    if st.button("☁️ Tarik Jurnal Cloud", type="primary", width="stretch"):
+                        _, pull_msg = gist_sync.pull_from_gist(db)
+                        st.session_state["gist_sync_status_msg"] = pull_msg
+                        st.rerun()
+            else:
+                st.info(
+                    "📱 **Mode HP/Cloud Aktif (Tanpa Perlu MT5 Terbuka):** Anda bisa langsung mencatat & menutup transaksi "
+                    "di tab **Catat Manual** (evaluasi AI otomatis langsung muncul!), mengunggah laporan MT5 (`.csv`/`.html`), "
+                    "atau mengaktifkan **Sinkronisasi Cloud 24 Jam (Laptop ↔ HP)** di tab **☁️ Sync & Impor/Backup**."
+                )
 
         analytics = db.get_analytics()
 
@@ -1581,10 +1675,11 @@ def main() -> None:
         a3.metric("Rata-Rata Hasil (R)", f"{analytics.avg_r_multiple:+.2f}R")
         a4.metric("Total PnL Tercatat", f"${analytics.total_pnl_usd:,.2f}")
 
-        tab_eval, tab_user, tab_sys = st.tabs([
-            "🧠 Evaluasi Otomatis (Kenapa Bisa Seperti Ini?)",
-            "📝 Catat Manual & Tabel Histori",
+        tab_eval, tab_user, tab_sys, tab_sync = st.tabs([
+            "🧠 Evaluasi Otomatis",
+            "📝 Catat & Tutup Transaksi",
             "🤖 Riwayat Sinyal Sistem",
+            "☁️ Sync & Impor/Backup",
         ])
 
         trades_df = db.list_user_trades()
@@ -1592,25 +1687,36 @@ def main() -> None:
         with tab_eval:
             st.subheader("Diagnosa & Pembelajaran Otomatis dari Transaksi Anda")
             if trades_df.empty:
-                st.info("Belum ada histori transaksi tertutup. Klik **Sinkronkan Histori MT5** di atas setelah ada transaksi selesai di MT5.")
+                st.info(
+                    "Belum ada histori transaksi tersimpan di perangkat ini. Anda tetap bisa menggunakannya **tanpa MT5 terbuka**:\n"
+                    "1. Catat transaksi di tab **📝 Catat & Tutup Transaksi** (centang *Transaksi sudah ditutup?* untuk langsung dapat diagnosa otomatis).\n"
+                    "2. Atau unggah file Backup JSON / Laporan Histori MT5 (`.csv` / `.html`) di tab **☁️ Sync & Impor/Backup**."
+                )
             else:
                 if analytics.top_mistakes:
                     st.write("**Ringkasan Pola Evaluasi Terbanyak:**")
                     st.write(" | ".join(f"**{m}** ({c}×)" for m, c in analytics.top_mistakes))
                 st.divider()
-                for _, row_t in trades_df.head(15).iterrows():
+                for _, row_t in trades_df.head(20).iterrows():
                     pnl_v = float(row_t["pnl_usd"]) if pd.notna(row_t["pnl_usd"]) else 0.0
-                    css_t = "sig-buy" if pnl_v > 0 else ("sig-sell" if pnl_v < 0 else "sig-wait")
-                    diag_text = str(row_t.get("auto_diagnosis") or row_t.get("lesson_note") or "Belum ada catatan evaluasi.")
+                    is_open_t = str(row_t.get("status", "CLOSED")).upper() != "CLOSED"
+                    css_t = "sig-wait" if is_open_t else ("sig-buy" if pnl_v > 0 else ("sig-sell" if pnl_v < 0 else "sig-wait"))
+                    diag_text = str(
+                        row_t.get("auto_diagnosis")
+                        or row_t.get("lesson_note")
+                        or ("Posisi masih terbuka — tutup posisi di tab Catat & Tutup Transaksi untuk melihat evaluasi otomatis." if is_open_t else "Belum ada catatan evaluasi.")
+                    )
                     r_val = f"{float(row_t['r_multiple']):+.2f}R" if pd.notna(row_t["r_multiple"]) else "N/A"
+                    status_badge = "⏳ TERBUKA" if is_open_t else f"PnL: ${pnl_v:+,.2f} ({r_val})"
                     st.markdown(
                         f"""
                         <div class="signal-card {css_t}">
-                            <h4 style="margin:0;">{row_t['pair']} {row_t['direction']} ({row_t['lot_size']} lot) — PnL: ${pnl_v:+,.2f} ({r_val}) | Tag: {row_t['mistake_tag']}</h4>
-                            <p style="margin:0.35rem 0 0 0;"><b>Kenapa bisa seperti ini:</b> {diag_text}</p>
+                            <h4 style="margin:0;">#{row_t['id']} {row_t['pair']} {row_t['direction']} ({row_t['lot_size']} lot) — {status_badge} | Tag: {row_t['mistake_tag'] or 'Menunggu'}</h4>
+                            <p style="margin:0.35rem 0 0 0;"><b>Evaluasi:</b> {diag_text}</p>
                             <p class="small-muted" style="margin:0.25rem 0 0 0;">
                                 Waktu: {row_t['trade_time_wib']} | Akun: {row_t['account_mode']} |
-                                Entry: {row_t['actual_entry']} → Exit: {row_t['actual_exit']} | SL: {row_t['planned_sl']} | TP: {row_t['planned_tp']}
+                                Entry: {row_t['actual_entry']} → Exit: {row_t['actual_exit'] if pd.notna(row_t['actual_exit']) else 'Belum ditutup'} |
+                                SL: {row_t['planned_sl']} | TP: {row_t['planned_tp']}
                             </p>
                         </div>
                         """,
@@ -1618,23 +1724,72 @@ def main() -> None:
                     )
 
         with tab_user:
+            # Panel cepat untuk menutup transaksi OPEN yang dicatat manual (sangat praktis di HP!)
+            if not trades_df.empty:
+                open_rows = trades_df[trades_df["status"] != "CLOSED"]
+                if not open_rows.empty:
+                    with st.expander(f"✅ Tutup Transaksi Terbuka ({len(open_rows)} posisi OPEN)", expanded=True):
+                        with st.form("close_open_trade_form"):
+                            open_options = [int(x) for x in open_rows["id"].tolist()]
+                            open_label_map = {
+                                int(r["id"]): f"#{int(r['id'])} — {r['pair']} {r['direction']} {r['lot_size']} lot @ {r['actual_entry']}"
+                                for _, r in open_rows.iterrows()
+                            }
+                            close_id = st.selectbox(
+                                "Pilih Transaksi yang Sudah Ditutup di MT5",
+                                options=open_options,
+                                format_func=lambda tid: open_label_map[tid],
+                            )
+                            c_cl1, c_cl2 = st.columns(2)
+                            sel_row = open_rows[open_rows["id"] == close_id].iloc[0]
+                            cl_exit = c_cl1.number_input(
+                                "Harga Exit Aktual",
+                                value=float(active_signal.reference_price or sel_row["actual_entry"]),
+                                format="%.5f",
+                            )
+                            cl_pnl = c_cl2.number_input(
+                                "Hasil PnL Bersih (USD)",
+                                value=0.0,
+                                step=1.0,
+                            )
+                            cl_note = st.text_input(
+                                "Catatan Tambahan (Opsional)",
+                                placeholder="Mis. Kena TP, atau geser SL ke BEP...",
+                            )
+                            if st.form_submit_button("✅ Tutup & Buat Evaluasi Otomatis", type="primary", width="stretch"):
+                                r_out = db.close_user_trade(
+                                    trade_id=int(close_id),
+                                    actual_exit=float(cl_exit),
+                                    pnl_usd=float(cl_pnl),
+                                    lesson_note=cl_note,
+                                    feed=feed,
+                                    ind_cfg=ind_cfg,
+                                    auto_diagnose=True,
+                                )
+                                if gist_sync.is_configured():
+                                    gist_sync.push_to_gist(db)
+                                r_txt = f"{r_out:+.2f}R" if r_out is not None else "N/A"
+                                st.success(f"Transaksi #{close_id} ditutup ({r_txt}) & evaluasi otomatis berhasil dibuat!")
+                                st.rerun()
+
             with st.form("log_trade_form"):
-                st.subheader("Catat Transaksi Manual (Tambahan)")
+                st.subheader("Catat Transaksi Baru (Demo / Real)")
                 f1, f2, f3 = st.columns(3)
                 j_pair = f1.selectbox("Pair", ALL_PAIRS, index=ALL_PAIRS.index(selected_pair))
                 j_tf = f1.selectbox("Timeframe", ["M15", "H1", "H4"], index=0)
                 j_mode = f1.selectbox("Jenis Akun Transaksi", ["DEMO", "REAL"])
                 j_dir = f2.selectbox("Arah", ["BUY", "SELL"])
                 j_lot = f2.number_input("Lot", min_value=0.01, value=0.01, step=0.01)
-                j_entry = f2.number_input("Harga Entry", value=float(active_signal.entry_price or 1.07000), format="%.5f")
+                j_entry = f2.number_input("Harga Entry", value=float(active_signal.entry_price or active_signal.reference_price or 1.07000), format="%.5f")
                 j_sl = f3.number_input("Stop Loss (SL)", value=float(active_signal.stop_loss or 1.06800), format="%.5f")
                 j_tp = f3.number_input("Take Profit (TP)", value=float(active_signal.take_profit or 1.07400), format="%.5f")
-                j_exit_on = f3.checkbox("Transaksi sudah ditutup?")
+                j_exit_on = f3.checkbox("Transaksi sudah ditutup? (Centang untuk langsung dapat evaluasi AI)")
                 j_exit = f3.number_input("Harga Exit (jika sudah ditutup)", value=float(j_entry), format="%.5f")
                 j_pnl = st.number_input("Hasil PnL (USD, jika sudah ditutup)", value=0.0, step=1.0)
                 j_mistake = st.selectbox(
                     "Tag Evaluasi / Kesalahan",
                     [
+                        "(Otomatis dari AI)",
                         "Disiplin Sesuai Rencana",
                         "Melawan Tren H4/H1",
                         "Sempat Profit Lalu Berbalik Arah",
@@ -1647,7 +1802,7 @@ def main() -> None:
                 )
                 j_note = st.text_area("Catatan Pembelajaran")
 
-                if st.form_submit_button("Simpan ke Trading Journal"):
+                if st.form_submit_button("💾 Simpan ke Trading Journal", type="primary", width="stretch"):
                     tid = db.log_user_trade(
                         pair=j_pair,
                         timeframe=j_tf,
@@ -1660,10 +1815,15 @@ def main() -> None:
                         actual_exit=j_exit if j_exit_on else None,
                         pnl_usd=j_pnl if j_exit_on else None,
                         account_mode=j_mode,
-                        mistake_tag=j_mistake,
+                        mistake_tag="" if j_mistake == "(Otomatis dari AI)" else j_mistake,
                         lesson_note=j_note,
+                        feed=feed,
+                        ind_cfg=ind_cfg,
+                        auto_diagnose=True,
                     )
-                    st.success(f"Transaksi pengguna #{tid} berhasil dicatat!")
+                    if gist_sync.is_configured():
+                        gist_sync.push_to_gist(db)
+                    st.success(f"Transaksi pengguna #{tid} berhasil dicatat! Cek hasil evaluasinya di tab Evaluasi Otomatis.")
                     st.rerun()
 
             if trades_df.empty:
@@ -1706,6 +1866,97 @@ def main() -> None:
                     width="stretch",
                     hide_index=True,
                 )
+
+        with tab_sync:
+            st.subheader("A. Backup & Restore Jurnal (Pindah Data Laptop ↔ HP Tanpa MT5)")
+            bk_col1, bk_col2 = st.columns(2)
+            with bk_col1:
+                export_json_str = db.export_journal_json()
+                st.download_button(
+                    label="⬇️ Download Backup Jurnal (.json)",
+                    data=export_json_str.encode("utf-8"),
+                    file_name=f"forex_ai_journal_{datetime.now(timezone.utc).strftime('%Y%m%d')}.json",
+                    mime="application/json",
+                    width="stretch",
+                )
+                st.caption("Unduh dari laptop, lalu unggah di HP agar seluruh histori MT5 & catatan langsung masuk ke HP.")
+            with bk_col2:
+                up_json = st.file_uploader(
+                    "⬆️ Unggah / Restore Backup Jurnal (.json)",
+                    type=["json"],
+                    key="journal_json_restore_up",
+                )
+                if up_json is not None and st.button("Impor Backup JSON Sekarang", width="stretch"):
+                    try:
+                        t_add, s_add = db.import_journal_json(up_json.getvalue().decode("utf-8"))
+                        if gist_sync.is_configured():
+                            gist_sync.push_to_gist(db)
+                        st.success(f"Berhasil mengimpor +{t_add} transaksi & +{s_add} sinyal baru (anti-duplikat)!")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Gagal membaca file backup JSON: {exc}")
+
+            st.divider()
+            st.subheader("B. Unggah Laporan Histori MT5 (.csv / .html)")
+            st.caption(
+                "Di MT5 laptop: klik tab **History -> klik kanan -> Report -> HTML** (atau ekspor CSV). "
+                "Unggah filenya di sini dari HP/laptop — semua transaksi otomatis masuk & didiagnosa tanpa MT5 perlu dibuka!"
+            )
+            mt5_rep_mode = st.selectbox("Jenis Akun Laporan MT5", ["DEMO", "REAL"], key="mt5_rep_acct_mode")
+            up_mt5_rep = st.file_uploader(
+                "Pilih file laporan MT5 (.html / .htm / .csv)",
+                type=["html", "htm", "csv"],
+                key="mt5_report_uploader",
+            )
+            if up_mt5_rep is not None and st.button("📥 Impor & Diagnosa Laporan MT5", type="primary", width="stretch"):
+                recs = parse_mt5_report_file(
+                    up_mt5_rep.getvalue(),
+                    filename=up_mt5_rep.name,
+                    account_mode=mt5_rep_mode,
+                )
+                if not recs:
+                    st.warning("Tidak ditemukan baris transaksi BUY/SELL yang valid untuk pair yang didukung di file tersebut.")
+                else:
+                    added_r, total_r = db.sync_mt5_closed_trades(recs, feed=feed, ind_cfg=ind_cfg)
+                    if gist_sync.is_configured():
+                        gist_sync.push_to_gist(db)
+                    st.success(
+                        f"Berhasil mengimpor +{added_r} transaksi baru dari {total_r} baris laporan MT5 dan membuat evaluasi otomatis!"
+                    )
+                    st.rerun()
+
+            st.divider()
+            st.subheader("C. Sinkronisasi Otomatis 24 Jam Laptop MT5 ↔ HP (Private GitHub Gist)")
+            if gist_sync.is_configured():
+                st.success(
+                    f"🟢 Private GitHub Gist Sync **AKTIF** | Gist ID: `{gist_sync.gist_id or '(Akan dibuat otomatis saat Push pertama)'}`"
+                )
+                gc1, gc2 = st.columns(2)
+                if gc1.button("⬇️ Tarik Data Terbaru dari Cloud Gist", width="stretch"):
+                    ok_pull, msg_pull = gist_sync.pull_from_gist(db)
+                    st.session_state["gist_sync_status_msg"] = msg_pull
+                    if ok_pull:
+                        st.success(msg_pull)
+                        st.rerun()
+                    else:
+                        st.error(msg_pull)
+                if gc2.button("⬆️ Unggah Jurnal Saat Ini ke Cloud Gist", type="primary", width="stretch"):
+                    ok_push, msg_push, _ = gist_sync.push_to_gist(db)
+                    st.session_state["gist_sync_status_msg"] = msg_push
+                    if ok_push:
+                        st.success(msg_push)
+                    else:
+                        st.error(msg_push)
+            else:
+                st.info(
+                    "Opsional (100% Gratis & Pribadi): Aktifkan agar histori MT5 yang disinkronkan di laptop **otomatis muncul 24 jam di HP** meski laptop & MT5 sedang mati."
+                )
+                with st.expander("📖 Cara Aktifkan Sinkronisasi 24 Jam Laptop ↔ HP (3 Langkah Mudah)"):
+                    st.markdown(
+                        "1. Buka GitHub -> **Settings -> Developer settings -> Personal access tokens -> Tokens (classic)** -> buat token baru, centang **hanya `gist`**.\n"
+                        "2. Masukkan token tersebut ke file `.env` di laptop (`GITHUB_JOURNAL_TOKEN=...`) dan juga ke **Streamlit Cloud -> App Settings -> Secrets**.\n"
+                        "3. Klik **Unggah Jurnal Saat Ini ke Cloud Gist** sekali untuk membuat Gist pribadi (rahasia), lalu tempelkan `GITHUB_JOURNAL_GIST_ID` yang muncul ke `.env` dan Streamlit Secrets."
+                    )
 
     # =========================================================================
     # 8. AI ASSISTANT (MENDALAM + KIRIM SCREENSHOT)
@@ -1867,7 +2118,44 @@ def main() -> None:
             )
         st.dataframe(pd.DataFrame(audit_rows), width="stretch", hide_index=True)
 
-        st.subheader("C. Pengaturan Profil, Strategi, Risiko & Filter Berita")
+        st.subheader("C. Kalibrasi Selisih Harga Broker MT5 (Mode HP / Cloud)")
+        st.caption(
+            "Pada mode Cloud, BTCUSD memakai Binance Vision real-time, sedangkan XAUUSD & Forex memakai Yahoo Finance. "
+            "Jika harga XAUUSD di broker MT5 HP Anda berbeda (mis. Futures vs Spot), masukkan harga MT5 sekarang untuk menyelaraskan otomatis."
+        )
+        cal_c1, cal_c2, cal_c3 = st.columns([1.2, 1.2, 1.0])
+        cal_pair = cal_c1.selectbox("Pair untuk Kalibrasi", ALL_PAIRS, index=ALL_PAIRS.index(selected_pair), key="set_cal_pair")
+        cal_spec = get_pair_spec(cal_pair)
+        cur_pair_off = float(st.session_state.get("broker_price_offsets", {}).get(cal_pair, 0.0))
+        ref_now_disp = float(active_signal.reference_price or 0.0) if cal_pair == selected_pair else 0.0
+        mt5_target_p = cal_c2.number_input(
+            f"Harga {cal_pair} di MT5 Sekarang (0 = pakai offset manual)",
+            min_value=0.0,
+            value=0.0,
+            format=f"%.{cal_spec.digits}f",
+            key="set_cal_mt5_price",
+        )
+        with cal_c3:
+            st.write(f"Offset aktif: `{cur_pair_off:+.{cal_spec.digits}f}`")
+            if st.button("🎯 Hitung & Samakan", width="stretch", key="set_cal_apply_btn"):
+                offsets_s = dict(st.session_state.get("broker_price_offsets", {}))
+                if mt5_target_p > 0 and ref_now_disp > 0:
+                    raw_cloud_price = ref_now_disp - cur_pair_off
+                    offsets_s[cal_pair] = round(mt5_target_p - raw_cloud_price, cal_spec.digits)
+                    st.session_state["broker_price_offsets"] = offsets_s
+                    clear_data_feed_caches()
+                    st.success(f"Kalibrasi {cal_pair} disimpan: {offsets_s[cal_pair]:+.{cal_spec.digits}f}")
+                    st.rerun()
+                else:
+                    st.warning("Pilih pair yang sama dengan Pair Aktif di sidebar dan isi Harga MT5 > 0.")
+            if cur_pair_off != 0.0 and st.button("Reset Kalibrasi", width="stretch", key="set_cal_reset_btn"):
+                offsets_s = dict(st.session_state.get("broker_price_offsets", {}))
+                offsets_s.pop(cal_pair, None)
+                st.session_state["broker_price_offsets"] = offsets_s
+                clear_data_feed_caches()
+                st.rerun()
+
+        st.subheader("D. Pengaturan Profil, Strategi, Risiko & Filter Berita")
         st.session_state["user_display_name"] = st.text_input(
             "Nama Panggilan di Dashboard & AI Assistant",
             value=str(st.session_state.get("user_display_name", "Rabbani Akmal")),
@@ -1903,7 +2191,7 @@ def main() -> None:
                 "Jeda Sesudah Berita (menit)", min_value=0, max_value=120, value=int(st.session_state["news_after_min"])
             )
 
-        st.subheader("D. Ringkasan Keamanan Sistem")
+        st.subheader("E. Ringkasan Keamanan Sistem")
         st.success(
             "- **Auto-Trading:** NONAKTIF secara permanen di kode (`AUTO_TRADING_ENABLED = False`).\n"
             "- **Eksekusi via AI Chat:** DIBLOKIR.\n"

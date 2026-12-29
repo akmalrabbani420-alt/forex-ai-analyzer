@@ -39,9 +39,9 @@ TIMESTAMP_ALIASES = ("timestamp", "time", "datetime", "date", "gmt time", "utc_t
 _CSV_FILE_CACHE: Dict[Tuple[str, int, int, str, int], MarketDataBundle] = {}
 _CSV_CACHE_MAX = 64
 
-# Cache singkat TTL 60 detik untuk API Publik agar klik halaman di Cloud responsif & hemat kuota
-_PUBLIC_API_CACHE: Dict[Tuple[str, str, int], Tuple[datetime, MarketDataBundle]] = {}
-_PUBLIC_API_TTL_SEC = 60
+# Cache singkat TTL 30 detik untuk API Publik agar klik halaman di Cloud responsif & lebih dekat ke live MT5
+_PUBLIC_API_CACHE: Dict[Tuple[str, str, int, float], Tuple[datetime, MarketDataBundle]] = {}
+_PUBLIC_API_TTL_SEC = 30
 
 
 def clear_data_feed_caches() -> None:
@@ -1258,18 +1258,152 @@ class MT5DataFeed(DataFeed):
 
 
 class PublicAPIDataFeed(DataFeed):
-    """Konektor API publik tanpa API key (Yahoo Finance) + opsi fallback CSV & Twelve Data via Secrets."""
+    """Konektor API publik tanpa API key (Binance Vision real-time untuk BTCUSD + Yahoo Finance untuk Forex/XAU) + fallback CSV."""
 
-    def __init__(self, max_age_hours: float = 96.0, fallback_to_csv: bool = True) -> None:
+    BINANCE_VISION_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
+    BINANCE_SYMBOL_MAP = {
+        "BTCUSD": "BTCUSDT",
+    }
+
+    def __init__(
+        self,
+        max_age_hours: float = 96.0,
+        fallback_to_csv: bool = True,
+        broker_price_offsets: Optional[Dict[str, float]] = None,
+    ) -> None:
         self.max_age_hours = max_age_hours
         self.fallback_to_csv = fallback_to_csv
         self.twelvedata_key = get_secret("TWELVEDATA_API_KEY", "").strip()
+        self.broker_price_offsets: Dict[str, float] = {
+            str(k).upper().strip(): float(v)
+            for k, v in (broker_price_offsets or {}).items()
+            if v is not None and abs(float(v)) > 0.0
+        }
+
+    def _get_offset(self, symbol: str) -> float:
+        return float(self.broker_price_offsets.get(symbol.upper().strip(), 0.0))
+
+    @staticmethod
+    def _apply_broker_offset(
+        bundle: MarketDataBundle, spec: PairSpec, offset: float
+    ) -> MarketDataBundle:
+        """Terapkan kalibrasi selisih harga broker secara transparan (mis. Futures GC=F -> Spot XAUUSD MT5)."""
+        if abs(offset) <= 1e-9 or not bundle.quality.is_valid or bundle.df.empty:
+            return bundle
+
+        adjusted_df = bundle.df.copy()
+        for col in ("open", "high", "low", "close"):
+            if col in adjusted_df.columns:
+                adjusted_df[col] = adjusted_df[col] + offset
+
+        # Pastikan harga hasil kalibrasi tetap positif dan valid
+        if (adjusted_df[["open", "high", "low", "close"]] <= 0).any().any():
+            bundle.quality.warnings.append(
+                f"Kalibrasi broker ({offset:+.{spec.digits}f}) diabaikan karena menghasilkan harga <= 0."
+            )
+            return bundle
+
+        bundle.df = adjusted_df
+        if bundle.bid is not None:
+            bundle.bid = round(bundle.bid + offset, spec.digits)
+        if bundle.ask is not None:
+            bundle.ask = round(bundle.ask + offset, spec.digits)
+        sign_txt = f"{offset:+.{spec.digits}f}"
+        bundle.source_detail = f"{bundle.source_detail} | Kalibrasi MT5: {sign_txt}"
+        bundle.quality.warnings.append(
+            f"Kalibrasi selisih harga broker aktif ({sign_txt}) agar selaras dengan harga MT5 Anda."
+        )
+        return bundle
+
+    def _fetch_binance_vision_ohlcv(
+        self, spec: PairSpec, timeframe: str, limit: int, now: datetime
+    ) -> Optional[MarketDataBundle]:
+        """Ambil candle kripto real-time gratis dari Binance Vision (US-cloud-safe, tanpa API key)."""
+        binance_sym = self.BINANCE_SYMBOL_MAP.get(spec.symbol)
+        if not binance_sym:
+            return None
+
+        interval_map = {
+            "M5": "5m",
+            "M15": "15m",
+            "H1": "1h",
+            "H4": "4h",
+            "D1": "1d",
+        }
+        if timeframe not in interval_map:
+            return None
+
+        try:
+            import requests
+
+            req_limit = min(1000, max(60, int(limit) + 2))
+            resp = requests.get(
+                self.BINANCE_VISION_KLINES_URL,
+                params={
+                    "symbol": binance_sym,
+                    "interval": interval_map[timeframe],
+                    "limit": req_limit,
+                },
+                timeout=8,
+            )
+            if resp.status_code != 200:
+                return None
+            klines = resp.json()
+            if not isinstance(klines, list) or len(klines) < 30:
+                return None
+
+            rows = [
+                {
+                    "timestamp": pd.to_datetime(int(k[0]), unit="ms", utc=True),
+                    "open": float(k[1]),
+                    "high": float(k[2]),
+                    "low": float(k[3]),
+                    "close": float(k[4]),
+                    "volume": float(k[5]),
+                }
+                for k in klines
+            ]
+            raw = pd.DataFrame(rows)
+            clean_df, quality = validate_and_clean_ohlcv(
+                raw,
+                spec.symbol,
+                timeframe,
+                now_utc=now,
+                check_freshness=True,
+                max_age_hours=self.max_age_hours,
+                drop_unclosed=True,
+                min_rows=30,
+            )
+            if not quality.is_valid or clean_df.empty:
+                return None
+            if len(clean_df) > limit:
+                clean_df = clean_df.iloc[-limit:].reset_index(drop=True)
+                quality.row_count = len(clean_df)
+
+            return MarketDataBundle(
+                pair=spec.symbol,
+                timeframe=timeframe,
+                df=clean_df,
+                source_name="API Publik Live (Binance Vision)",
+                source_detail=f"Spot {binance_sym} real-time (tanpa API key, US-cloud-safe)",
+                fetched_at_utc=now,
+                timezone_display=APP_TIMEZONE,
+                quality=quality,
+                bid=None,
+                ask=None,
+                spread_pips=None,
+                broker_symbol=binance_sym,
+                is_historical_csv=False,
+            )
+        except Exception:
+            return None
 
     def _csv_fallback_bundle(
-        self, pair: str, timeframe: str, limit: int, api_reason: str
+        self, pair: str, timeframe: str, limit: int, api_reason: str, offset: float = 0.0
     ) -> Optional[MarketDataBundle]:
         if not self.fallback_to_csv:
             return None
+        spec = get_pair_spec(pair)
         csv_b = CSVDataFeed(data_dir=DATA_DIR).get_ohlcv(pair, timeframe, limit=limit)
         if csv_b.quality.is_valid and len(csv_b.df) > 0:
             csv_b.source_name = "Fallback CSV Historis (API Publik sementara gagal)"
@@ -1277,7 +1411,8 @@ class PublicAPIDataFeed(DataFeed):
             csv_b.quality.warnings.append(
                 f"API Publik tidak dapat dijangkau ({api_reason}); beralih aman ke data CSV historis."
             )
-            _PUBLIC_API_CACHE[(pair, timeframe, int(limit or 0))] = (_now_utc(), csv_b)
+            csv_b = self._apply_broker_offset(csv_b, spec, offset)
+            _PUBLIC_API_CACHE[(pair, timeframe, int(limit or 0), round(offset, 6))] = (_now_utc(), csv_b)
             return csv_b
         return None
 
@@ -1286,7 +1421,8 @@ class PublicAPIDataFeed(DataFeed):
     ) -> MarketDataBundle:
         spec = get_pair_spec(pair)
         now = _now_utc()
-        api_key = (spec.symbol, timeframe, int(limit or 0))
+        offset = self._get_offset(spec.symbol)
+        api_key = (spec.symbol, timeframe, int(limit or 0), round(offset, 6))
         cached = _PUBLIC_API_CACHE.get(api_key)
         if cached is not None:
             c_time, c_bundle = cached
@@ -1307,10 +1443,18 @@ class PublicAPIDataFeed(DataFeed):
                     is_historical_csv=c_bundle.is_historical_csv,
                 )
 
+        # Utamakan Binance Vision real-time untuk BTCUSD agar jauh lebih sinkron dengan MT5 dibanding Yahoo
+        if spec.symbol in self.BINANCE_SYMBOL_MAP:
+            bn_bundle = self._fetch_binance_vision_ohlcv(spec, timeframe, limit, now)
+            if bn_bundle is not None and bn_bundle.quality.is_valid:
+                bn_bundle = self._apply_broker_offset(bn_bundle, spec, offset)
+                _PUBLIC_API_CACHE[api_key] = (now, bn_bundle)
+                return bn_bundle
+
         try:
             import yfinance as yf  # type: ignore
         except ImportError:
-            fb = self._csv_fallback_bundle(spec.symbol, timeframe, limit, "yfinance belum terinstal")
+            fb = self._csv_fallback_bundle(spec.symbol, timeframe, limit, "yfinance belum terinstal", offset=offset)
             if fb is not None:
                 return fb
             return MarketDataBundle(
@@ -1344,7 +1488,7 @@ class PublicAPIDataFeed(DataFeed):
             ticker = yf.Ticker(spec.yahoo_ticker)
             hist = ticker.history(period=yf_period, interval=yf_interval, auto_adjust=False)
         except Exception as exc:
-            fb = self._csv_fallback_bundle(spec.symbol, timeframe, limit, str(exc))
+            fb = self._csv_fallback_bundle(spec.symbol, timeframe, limit, str(exc), offset=offset)
             if fb is not None:
                 return fb
             return MarketDataBundle(
@@ -1363,7 +1507,7 @@ class PublicAPIDataFeed(DataFeed):
             )
 
         if hist is None or len(hist) == 0:
-            fb = self._csv_fallback_bundle(spec.symbol, timeframe, limit, "respon kosong")
+            fb = self._csv_fallback_bundle(spec.symbol, timeframe, limit, "respon kosong", offset=offset)
             if fb is not None:
                 return fb
             return MarketDataBundle(
@@ -1446,26 +1590,34 @@ class PublicAPIDataFeed(DataFeed):
             broker_symbol=spec.yahoo_ticker,
             is_historical_csv=False,
         )
+        bundle = self._apply_broker_offset(bundle, spec, offset)
         if quality.is_valid:
             _PUBLIC_API_CACHE[api_key] = (now, bundle)
         return bundle
 
     def get_connection_status(self) -> ConnectionStatus:
         now = _now_utc()
+        cal_note = ""
+        if self.broker_price_offsets:
+            pairs_cal = ", ".join(f"{k}({v:+g})" for k, v in self.broker_price_offsets.items())
+            cal_note = f" | Kalibrasi MT5 aktif: {pairs_cal}"
         try:
             import yfinance  # noqa: F401
 
             return ConnectionStatus(
-                source_name="API Publik (Yahoo Finance)",
+                source_name="API Publik Live (Binance BTC + Yahoo Forex/XAU)",
                 connected=True,
                 mode="public_api",
-                detail="Siap mengambil data publik gratis tanpa API key (delay/tanpa bid-ask broker).",
-                server_or_endpoint="query1.finance.yahoo.com",
+                detail=(
+                    "BTCUSD real-time via Binance Vision; Forex & XAUUSD via Yahoo Finance "
+                    f"(gratis tanpa API key, refresh tiap 30 detik){cal_note}."
+                ),
+                server_or_endpoint="data-api.binance.vision & query1.finance.yahoo.com",
                 checked_at_wib=_format_wib(now),
             )
         except ImportError:
             return ConnectionStatus(
-                source_name="API Publik (Yahoo Finance)",
+                source_name="API Publik Live",
                 connected=False,
                 mode="public_api",
                 detail="Paket yfinance belum terinstal.",
