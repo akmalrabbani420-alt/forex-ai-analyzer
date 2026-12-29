@@ -19,6 +19,7 @@ Keamanan:
 from __future__ import annotations
 
 import hmac
+import importlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional
@@ -27,6 +28,19 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
+
+import data_feed as _data_feed_mod
+import journal as _journal_mod
+
+# Pastikan hot-reload Streamlit Cloud selalu memuat modul terbaru saat git push
+if not hasattr(_data_feed_mod, "clear_data_feed_caches") or not hasattr(
+    _data_feed_mod.PublicAPIDataFeed, "_fetch_binance_vision_ohlcv"
+):
+    _data_feed_mod = importlib.reload(_data_feed_mod)
+if not hasattr(_journal_mod, "GitHubGistJournalSync") or not hasattr(
+    _journal_mod, "parse_mt5_report_file"
+):
+    _journal_mod = importlib.reload(_journal_mod)
 
 from ai_assistant import (
     AssistantContext,
