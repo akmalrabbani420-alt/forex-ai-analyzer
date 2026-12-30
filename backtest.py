@@ -210,7 +210,7 @@ def _simulate_segment(
     *,
     mode: str = "main_strategy",  # "main_strategy" atau "baseline_ema_cross"
 ) -> tuple[List[BacktestTrade], pd.DataFrame, BacktestMetrics]:
-    """Simulasi kronologis 1 segmen dengan spread, komisi, slippage, dan SL konservatif."""
+    """Simulasi kronologis 1 segmen berbasis array NumPy cepat (spread, komisi, slippage, dan SL konservatif)."""
     spec = get_pair_spec(pair)
     equity = float(risk_cfg.account_balance)
     trades: List[BacktestTrade] = []
@@ -221,45 +221,98 @@ def _simulate_segment(
     min_sl_price = spec.min_sl_pips * spec.pip_size
 
     n = len(df_seg)
+    if n < 3:
+        eq_df = pd.DataFrame(eq_rows)
+        return trades, eq_df, _compute_metrics(segment_name, df_seg, trades, eq_df, risk_cfg.account_balance)
+
+    # Pra-ekstrak seluruh kolom ke array 1D NumPy agar simulasi ~10x lebih cepat daripada .iloc per bar
+    ts_arr = df_seg["timestamp"].tolist()
+    open_arr = df_seg["open"].to_numpy(dtype=float)
+    high_arr = df_seg["high"].to_numpy(dtype=float)
+    low_arr = df_seg["low"].to_numpy(dtype=float)
+    close_arr = df_seg["close"].to_numpy(dtype=float)
+    ema20_arr = df_seg["ema_20"].to_numpy(dtype=float)
+    ema50_arr = df_seg["ema_50"].to_numpy(dtype=float)
+    ema200_arr = df_seg["ema_200"].to_numpy(dtype=float)
+    rsi_arr = df_seg["rsi_14"].to_numpy(dtype=float)
+    macd_arr = df_seg["macd"].to_numpy(dtype=float)
+    macds_arr = df_seg["macd_signal"].to_numpy(dtype=float)
+    macdh_arr = df_seg["macd_hist"].to_numpy(dtype=float)
+    atr_arr = df_seg["atr_14"].to_numpy(dtype=float)
+    er_arr = (
+        df_seg["efficiency_ratio"].to_numpy(dtype=float)
+        if "efficiency_ratio" in df_seg.columns
+        else np.full(n, 0.35, dtype=float)
+    )
+    h1_arr = df_seg["h1_trend"].astype(str).tolist() if "h1_trend" in df_seg.columns else ["SIDEWAYS"] * n
+    h4_arr = df_seg["h4_trend"].astype(str).tolist() if "h4_trend" in df_seg.columns else ["SIDEWAYS"] * n
+    has_spread = "spread" in df_seg.columns
+    spread_arr = df_seg["spread"].to_numpy(dtype=float) if has_spread else np.full(n, np.nan, dtype=float)
+
     i = 1  # Mulai dari bar 1 agar prev bar tersedia
     trade_no = 0
 
     while i < n - 1:
-        row = df_seg.iloc[i]
-        prev = df_seg.iloc[i - 1]
-        eq_rows.append({"timestamp": row["timestamp"], "equity": round(equity, 2)})
+        eq_rows.append({"timestamp": ts_arr[i], "equity": round(equity, 2)})
 
-        atr = float(row["atr_14"]) if pd.notna(row["atr_14"]) else 0.0
-        if atr <= 0 or pd.isna(row["rsi_14"]) or pd.isna(row["macd_hist"]):
+        atr = float(atr_arr[i])
+        rsi = float(rsi_arr[i])
+        macd_hist = float(macdh_arr[i])
+        if not np.isfinite(atr) or atr <= 0 or not np.isfinite(rsi) or not np.isfinite(macd_hist):
             i += 1
             continue
 
         signal_dir: Optional[str] = None
+        close_p = float(close_arr[i])
+        open_p = float(open_arr[i])
+        high_p = float(high_arr[i])
+        low_p = float(low_arr[i])
+        ema20 = float(ema20_arr[i])
+        ema50 = float(ema50_arr[i])
+        ema200 = float(ema200_arr[i])
+        macd = float(macd_arr[i])
+        macd_sig = float(macds_arr[i])
+        prev_hist = float(macdh_arr[i - 1]) if np.isfinite(macdh_arr[i - 1]) else macd_hist
+        er_val = float(er_arr[i]) if np.isfinite(er_arr[i]) else 0.35
+        h4_t = h4_arr[i]
+        h1_t = h1_arr[i]
+
         if mode == "main_strategy":
-            h4_t = row["h4_trend"]
-            h1_t = row["h1_trend"]
-            close_p = float(row["close"])
-            ema20 = float(row["ema_20"])
-            ema50 = float(row["ema_50"])
-            ema200 = float(row["ema_200"])
-            rsi = float(row["rsi_14"])
-            macd = float(row["macd"])
-            macd_sig = float(row["macd_signal"])
-            macd_hist = float(row["macd_hist"])
-            prev_hist = float(prev["macd_hist"]) if pd.notna(prev["macd_hist"]) else macd_hist
-            er_val = float(row["efficiency_ratio"]) if ("efficiency_ratio" in df_seg.columns and pd.notna(row["efficiency_ratio"])) else 0.35
             dist_ok = abs(close_p - ema20) <= atr * strat_cfg.pullback_ema_atr_mult * 1.5
-            # Filter regime choppy (hindari entry saat pasar terlalu datar/berombak)
             not_choppy = er_val >= 0.12
-            # Filter candle penolakan berlawanan (hindari BUY tepat setelah Bearish Engulfing / SELL setelah Bullish Engulfing)
-            o_now, c_now = float(row["open"]), close_p
-            o_prev, c_prev = float(prev["open"]), float(prev["close"])
-            bear_engulf = c_prev > o_prev and c_now < o_now and o_now >= c_prev and c_now <= o_prev
-            bull_engulf = c_prev < o_prev and c_now > o_now and o_now <= c_prev and c_now >= o_prev
+
+            # Kualitas penutupan candle (CLV), kemiringan EMA 20, & momentum MACD sehat
+            rng_i = high_p - low_p
+            clv = ((close_p - low_p) / rng_i) if rng_i > 1e-12 else 0.5
+            ema20_prev3 = float(ema20_arr[max(0, i - 3)])
+            ema_slope_up = ema20 >= ema20_prev3
+            ema_slope_dn = ema20 <= ema20_prev3
+            macd_not_fading_up = macd_hist >= prev_hist * 0.85
+            macd_not_fading_dn = macd_hist <= prev_hist * 0.85
+
+            # Filter penolakan candle berlawanan (Engulfing & Liquidity Sweep) + Anti-Exhaustion
+            o_prev, c_prev = float(open_arr[i - 1]), float(close_arr[i - 1])
+            bear_engulf = c_prev > o_prev and close_p < open_p and open_p >= c_prev and close_p <= o_prev
+            bull_engulf = c_prev < o_prev and close_p > open_p and open_p <= c_prev and close_p >= o_prev
+
+            prior_hi = float(high_arr[max(0, i - 12) : i].max()) if i >= 4 else high_p
+            prior_lo = float(low_arr[max(0, i - 12) : i].min()) if i >= 4 else low_p
+            up_wick = high_p - max(open_p, close_p)
+            lo_wick = min(open_p, close_p) - low_p
+            sweep_high = rng_i > 1e-12 and high_p > prior_hi + 0.12 * atr and close_p < prior_hi and up_wick >= 0.38 * rng_i
+            sweep_low = rng_i > 1e-12 and low_p < prior_lo - 0.12 * atr and close_p > prior_lo and lo_wick >= 0.38 * rng_i
+
+            bull_exhaust = i >= 4 and (close_p - ema50) > 2.2 * atr and bool(np.all(close_arr[i - 3 : i + 1] > open_arr[i - 3 : i + 1]))
+            bear_exhaust = i >= 4 and (ema50 - close_p) > 2.2 * atr and bool(np.all(close_arr[i - 3 : i + 1] < open_arr[i - 3 : i + 1]))
 
             if (
                 not_choppy
                 and not bear_engulf
+                and not sweep_high
+                and not bull_exhaust
+                and clv >= 0.40
+                and ema_slope_up
+                and macd_not_fading_up
                 and h4_t == "BULLISH"
                 and h1_t == "BULLISH"
                 and close_p > ema200
@@ -274,6 +327,11 @@ def _simulate_segment(
             elif (
                 not_choppy
                 and not bull_engulf
+                and not sweep_low
+                and not bear_exhaust
+                and clv <= 0.60
+                and ema_slope_dn
+                and macd_not_fading_dn
                 and h4_t == "BEARISH"
                 and h1_t == "BEARISH"
                 and close_p < ema200
@@ -286,53 +344,51 @@ def _simulate_segment(
             ):
                 signal_dir = "SELL"
         elif mode == "trend_following":
-            if row["h4_trend"] == "BULLISH" and row["h1_trend"] == "BULLISH" and row["close"] > row["ema_200"] and row["ema_20"] > row["ema_50"] and 45 <= row["rsi_14"] <= 68:
+            if h4_t == "BULLISH" and h1_t == "BULLISH" and close_p > ema200 and ema20 > ema50 and 45 <= rsi <= 68:
                 signal_dir = "BUY"
-            elif row["h4_trend"] == "BEARISH" and row["h1_trend"] == "BEARISH" and row["close"] < row["ema_200"] and row["ema_20"] < row["ema_50"] and 32 <= row["rsi_14"] <= 55:
+            elif h4_t == "BEARISH" and h1_t == "BEARISH" and close_p < ema200 and ema20 < ema50 and 32 <= rsi <= 55:
                 signal_dir = "SELL"
         elif mode == "pullback_trend":
-            dist_ema = abs(float(row["close"]) - float(row["ema_20"]))
-            if row["h4_trend"] == "BULLISH" and row["h1_trend"] == "BULLISH" and dist_ema <= 0.7 * atr and float(row["close"]) > float(row["open"]) and 42 <= row["rsi_14"] <= 62:
+            dist_ema = abs(close_p - ema20)
+            if h4_t == "BULLISH" and h1_t == "BULLISH" and dist_ema <= 0.7 * atr and close_p > open_p and 42 <= rsi <= 62:
                 signal_dir = "BUY"
-            elif row["h4_trend"] == "BEARISH" and row["h1_trend"] == "BEARISH" and dist_ema <= 0.7 * atr and float(row["close"]) < float(row["open"]) and 38 <= row["rsi_14"] <= 58:
+            elif h4_t == "BEARISH" and h1_t == "BEARISH" and dist_ema <= 0.7 * atr and close_p < open_p and 38 <= rsi <= 58:
                 signal_dir = "SELL"
         elif mode == "momentum_rsi_macd":
-            if row["h1_trend"] == "BULLISH" and row["macd"] > row["macd_signal"] and row["macd_hist"] > float(prev["macd_hist"]) and 52 <= row["rsi_14"] <= 68:
+            if h1_t == "BULLISH" and macd > macd_sig and macd_hist > prev_hist and 52 <= rsi <= 68:
                 signal_dir = "BUY"
-            elif row["h1_trend"] == "BEARISH" and row["macd"] < row["macd_signal"] and row["macd_hist"] < float(prev["macd_hist"]) and 32 <= row["rsi_14"] <= 48:
+            elif h1_t == "BEARISH" and macd < macd_sig and macd_hist < prev_hist and 32 <= rsi <= 48:
                 signal_dir = "SELL"
         elif mode == "breakout_retest":
-            win_hi = float(df_seg["high"].iloc[max(0, i - 20) : i].max())
-            win_lo = float(df_seg["low"].iloc[max(0, i - 20) : i].min())
-            if float(row["close"]) > win_hi and row["h1_trend"] != "BEARISH" and row["macd_hist"] > 0:
+            win_hi = float(high_arr[max(0, i - 20) : i].max())
+            win_lo = float(low_arr[max(0, i - 20) : i].min())
+            if close_p > win_hi and h1_t != "BEARISH" and macd_hist > 0:
                 signal_dir = "BUY"
-            elif float(row["close"]) < win_lo and row["h1_trend"] != "BULLISH" and row["macd_hist"] < 0:
+            elif close_p < win_lo and h1_t != "BULLISH" and macd_hist < 0:
                 signal_dir = "SELL"
         elif mode == "sr_price_action":
-            o_n, c_n, h_n, l_n = float(row["open"]), float(row["close"]), float(row["high"]), float(row["low"])
-            o_p, c_p = float(prev["open"]), float(prev["close"])
-            bull_eng = c_p < o_p and c_n > o_n and o_n <= c_p and c_n >= o_p
-            bear_eng = c_p > o_p and c_n < o_n and o_n >= c_p and c_n <= o_p
-            if bull_eng and row["h1_trend"] != "BEARISH" and row["rsi_14"] <= 60:
+            o_p, c_p = float(open_arr[i - 1]), float(close_arr[i - 1])
+            bull_eng = c_p < o_p and close_p > open_p and open_p <= c_p and close_p >= o_p
+            bear_eng = c_p > o_p and close_p < open_p and open_p >= c_p and close_p <= o_p
+            if bull_eng and h1_t != "BEARISH" and rsi <= 60:
                 signal_dir = "BUY"
-            elif bear_eng and row["h1_trend"] != "BULLISH" and row["rsi_14"] >= 40:
+            elif bear_eng and h1_t != "BULLISH" and rsi >= 40:
                 signal_dir = "SELL"
         elif mode == "range_trading":
-            er_v = float(row["efficiency_ratio"]) if ("efficiency_ratio" in df_seg.columns and pd.notna(row["efficiency_ratio"])) else 0.5
-            win_hi = float(df_seg["high"].iloc[max(0, i - 30) : i].max())
-            win_lo = float(df_seg["low"].iloc[max(0, i - 30) : i].min())
+            win_hi = float(high_arr[max(0, i - 30) : i].max())
+            win_lo = float(low_arr[max(0, i - 30) : i].min())
             rng = win_hi - win_lo
-            if er_v < 0.30 and rng >= 2.2 * atr:
-                pos_r = (float(row["close"]) - win_lo) / rng
-                if pos_r <= 0.25 and row["rsi_14"] <= 42 and float(row["close"]) > float(row["open"]):
+            if er_val < 0.30 and rng >= 2.2 * atr:
+                pos_r = (close_p - win_lo) / rng
+                if pos_r <= 0.25 and rsi <= 42 and close_p > open_p:
                     signal_dir = "BUY"
-                elif pos_r >= 0.75 and row["rsi_14"] >= 58 and float(row["close"]) < float(row["open"]):
+                elif pos_r >= 0.75 and rsi >= 58 and close_p < open_p:
                     signal_dir = "SELL"
         else:
             # Baseline pembanding: crossover sederhana EMA 20 & EMA 50
-            if prev["ema_20"] <= prev["ema_50"] and row["ema_20"] > row["ema_50"]:
+            if ema20_arr[i - 1] <= ema50_arr[i - 1] and ema20 > ema50:
                 signal_dir = "BUY"
-            elif prev["ema_20"] >= prev["ema_50"] and row["ema_20"] < row["ema_50"]:
+            elif ema20_arr[i - 1] >= ema50_arr[i - 1] and ema20 < ema50:
                 signal_dir = "SELL"
 
         if signal_dir is None:
@@ -340,14 +396,13 @@ def _simulate_segment(
             continue
 
         # Eksekusi realistis pada OPEN candle berikutnya (i + 1) + spread/2 + slippage
-        next_bar = df_seg.iloc[i + 1]
         bar_spread_pips = (
-            float(next_bar["spread"])
-            if "spread" in df_seg.columns and pd.notna(next_bar["spread"])
+            float(spread_arr[i + 1])
+            if (has_spread and np.isfinite(spread_arr[i + 1]))
             else spread_pips_default
         )
         half_spread_price = (bar_spread_pips * spec.pip_size) / 2.0
-        raw_open = float(next_bar["open"])
+        raw_open = float(open_arr[i + 1])
         sl_dist = max(atr * strat_cfg.sl_atr_multiplier, min_sl_price)
 
         if signal_dir == "BUY":
@@ -393,43 +448,52 @@ def _simulate_segment(
         )
         commission_usd = risk_cfg.commission_per_lot_usd * lot
 
-        # Telusuri candle demi candle mulai bar entry (i + 1)
+        # Telusuri candle demi candle dengan array NumPy cepat mulai bar entry (i + 1)
         exit_idx = n - 1
-        exit_price = float(df_seg.iloc[-1]["close"])
+        exit_price = float(close_arr[-1])
         exit_reason = "END_OF_PERIOD"
 
-        for j in range(i + 1, n):
-            b = df_seg.iloc[j]
-            b_high = float(b["high"])
-            b_low = float(b["low"])
-
-            if signal_dir == "BUY":
-                hit_sl = b_low <= stop_loss
-                hit_tp = b_high >= take_profit
-            else:
-                hit_sl = b_high >= stop_loss
-                hit_tp = b_low <= take_profit
-
-            # Penanganan KONSERVATIF: jika SL & TP sama-sama tersentuh di 1 candle -> SL duluan!
-            if hit_sl and hit_tp:
-                exit_idx = j
-                exit_price = stop_loss - slippage_price if signal_dir == "BUY" else stop_loss + slippage_price
-                exit_reason = "SL_CONSERVATIVE_TIE"
-                break
-            if hit_sl:
-                exit_idx = j
-                exit_price = stop_loss - slippage_price if signal_dir == "BUY" else stop_loss + slippage_price
-                exit_reason = "SL"
-                break
-            if hit_tp:
-                exit_idx = j
-                exit_price = take_profit
-                exit_reason = "TP"
-                break
+        if signal_dir == "BUY":
+            for j in range(i + 1, n):
+                hit_sl = low_arr[j] <= stop_loss
+                hit_tp = high_arr[j] >= take_profit
+                if hit_sl and hit_tp:
+                    exit_idx = j
+                    exit_price = stop_loss - slippage_price
+                    exit_reason = "SL_CONSERVATIVE_TIE"
+                    break
+                if hit_sl:
+                    exit_idx = j
+                    exit_price = stop_loss - slippage_price
+                    exit_reason = "SL"
+                    break
+                if hit_tp:
+                    exit_idx = j
+                    exit_price = take_profit
+                    exit_reason = "TP"
+                    break
+        else:
+            for j in range(i + 1, n):
+                hit_sl = high_arr[j] >= stop_loss
+                hit_tp = low_arr[j] <= take_profit
+                if hit_sl and hit_tp:
+                    exit_idx = j
+                    exit_price = stop_loss + slippage_price
+                    exit_reason = "SL_CONSERVATIVE_TIE"
+                    break
+                if hit_sl:
+                    exit_idx = j
+                    exit_price = stop_loss + slippage_price
+                    exit_reason = "SL"
+                    break
+                if hit_tp:
+                    exit_idx = j
+                    exit_price = take_profit
+                    exit_reason = "TP"
+                    break
 
         price_diff = (exit_price - entry_price) if signal_dir == "BUY" else (entry_price - exit_price)
         pips_gained = price_diff / spec.pip_size
-        # Spread penutupan (half spread) + komisi
         exit_spread_cost = (bar_spread_pips / 2.0) * pip_val * lot
         total_cost = (bar_spread_pips + risk_cfg.slippage_pips) * pip_val * lot + commission_usd
         pnl_usd = (pips_gained * pip_val * lot) - exit_spread_cost - commission_usd
@@ -442,9 +506,9 @@ def _simulate_segment(
                 trade_no=trade_no,
                 segment=segment_name,
                 direction=signal_dir,
-                signal_time=row["timestamp"],
-                entry_time=next_bar["timestamp"],
-                exit_time=df_seg.iloc[exit_idx]["timestamp"],
+                signal_time=ts_arr[i],
+                entry_time=ts_arr[i + 1],
+                exit_time=ts_arr[exit_idx],
                 entry_price=round(entry_price, spec.digits),
                 stop_loss=round(stop_loss, spec.digits),
                 take_profit=round(take_profit, spec.digits),
@@ -457,12 +521,12 @@ def _simulate_segment(
                 equity_after=round(equity, 2),
             )
         )
-        eq_rows.append({"timestamp": df_seg.iloc[exit_idx]["timestamp"], "equity": round(equity, 2)})
+        eq_rows.append({"timestamp": ts_arr[exit_idx], "equity": round(equity, 2)})
         # Lanjutkan setelah posisi ditutup (tidak overlap 1 pair)
         i = exit_idx + 1
 
     if n > 0:
-        eq_rows.append({"timestamp": df_seg.iloc[-1]["timestamp"], "equity": round(equity, 2)})
+        eq_rows.append({"timestamp": ts_arr[-1], "equity": round(equity, 2)})
 
     eq_df = pd.DataFrame(eq_rows).drop_duplicates(subset=["timestamp"], keep="last")
     metrics = _compute_metrics(segment_name, df_seg, trades, eq_df, risk_cfg.account_balance)

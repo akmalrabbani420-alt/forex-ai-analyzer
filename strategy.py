@@ -11,9 +11,10 @@ Prinsip utama:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from chart_methods import ChartMethodsSummary, analyze_chart_methods
@@ -90,6 +91,15 @@ class SignalResult:
     @property
     def rule_score_label(self) -> str:
         return f"{self.rules_passed}/{self.rules_total} aturan terpenuhi ({self.confirmation_level})"
+
+
+_SIGNAL_CACHE: "OrderedDict[Tuple, SignalResult]" = OrderedDict()
+_SIGNAL_CACHE_MAX = 64
+
+
+def clear_signal_cache() -> None:
+    """Bersihkan cache hasil sinyal (berguna saat pengujian atau refresh manual)."""
+    _SIGNAL_CACHE.clear()
 
 
 def _format_wib_opt(dt_utc: Optional[datetime]) -> str:
@@ -227,11 +237,55 @@ def generate_signal(
             data_valid=False,
         )
 
-    # 2. Hitung indikator, ringkasan, & multi-metode baca grafik untuk H4, H1, M15
+    # 1b. Cek cache hasil sinyal berbasis fingerprint candle terakhir (respons < 0.5 ms saat rerun UI)
+    tf_fps = []
+    for tf in required_tfs:
+        b = mtf_bundles[tf]
+        n_b = len(b.df)
+        tf_fps.append(
+            (
+                tf,
+                n_b,
+                b.quality.last_timestamp_utc,
+                round(float(b.df["close"].iloc[-1]), 6) if n_b > 0 else 0.0,
+                b.bid,
+                b.ask,
+                b.spread_pips,
+                b.source_detail,
+            )
+        )
+    sig_cache_key = (
+        spec.symbol,
+        tuple(tf_fps),
+        (
+            ind_cfg.ema_fast, ind_cfg.ema_mid, ind_cfg.ema_slow, ind_cfg.rsi_period,
+            ind_cfg.macd_fast, ind_cfg.macd_slow, ind_cfg.macd_signal, ind_cfg.atr_period,
+        ),
+        (
+            strat_cfg.target_rr, strat_cfg.min_rr, strat_cfg.account_mode,
+            strat_cfg.decision_speed, strat_cfg.sl_atr_multiplier,
+            strat_cfg.rsi_buy_min, strat_cfg.rsi_buy_max,
+            strat_cfg.rsi_sell_min, strat_cfg.rsi_sell_max,
+        ),
+        (
+            r_cfg.account_balance, r_cfg.account_currency, r_cfg.account_type,
+            r_cfg.risk_per_trade_pct, r_cfg.commission_per_lot_usd, r_cfg.slippage_pips,
+        ),
+        bool(news_blackout.in_blackout) if news_blackout else False,
+        news_blackout.reason if (news_blackout and news_blackout.in_blackout) else "",
+        round(used_daily_risk_pct, 4),
+        int(open_simulated_positions),
+    )
+    cached_sig = _SIGNAL_CACHE.get(sig_cache_key)
+    if cached_sig is not None:
+        _SIGNAL_CACHE.move_to_end(sig_cache_key)
+        return cached_sig
+
+    # 2. Hitung indikator (zero-copy read-only), ringkasan, & multi-metode baca grafik untuk H4, H1, M15
     snapshots: Dict[str, TrendSnapshot] = {}
     chart_methods: Dict[str, ChartMethodsSummary] = {}
     for tf in required_tfs:
-        df_ind = compute_indicators(mtf_bundles[tf].df, ind_cfg)
+        df_ind = compute_indicators(mtf_bundles[tf].df, ind_cfg, copy=False)
         snap_tf = summarize_timeframe(df_ind, spec.symbol, tf, ind_cfg)
         snapshots[tf] = snap_tf
         chart_methods[tf] = analyze_chart_methods(df_ind, tf, sr=snap_tf.sr)
@@ -492,7 +546,7 @@ def generate_signal(
     elif m15_methods.composite_bias != "NETRAL":
         unmet.append(f"Multi-Metode Grafik M15 justru condong {m15_methods.composite_bias}: {m15_methods.summary_id}")
 
-    # Peringatan pembalikan dini berlawanan arah -> tahan entry agar tidak terjebak "baru masuk langsung turun/naik"
+    # Peringatan pembalikan dini berlawanan arah, jebakan Liquidity Sweep, Double Top/Bottom, atau kelelahan tren
     opposing_reversal = (
         (eval_dir == "BUY" and early_rev_alert == "BEARISH_REVERSAL_RISK")
         or (eval_dir == "SELL" and early_rev_alert == "BULLISH_REVERSAL_RISK")
@@ -501,6 +555,46 @@ def generate_signal(
         unmet.append(
             "Peringatan Pembalikan Dini aktif melawan arah setup: " + "; ".join(early_rev_reasons)
         )
+
+    opposing_smc = (
+        (eval_dir == "BUY" and m15_methods.smart_money.event == "LIQUIDITY_SWEEP_HIGH")
+        or (eval_dir == "SELL" and m15_methods.smart_money.event == "LIQUIDITY_SWEEP_LOW")
+    )
+    if opposing_smc:
+        unmet.append(f"Jebakan Smart Money: {m15_methods.smart_money.explanation_id}")
+
+    opposing_formation = (
+        (eval_dir == "BUY" and m15_methods.chart_formation.formation == "DOUBLE_TOP_BEARISH")
+        or (eval_dir == "SELL" and m15_methods.chart_formation.formation == "DOUBLE_BOTTOM_BULLISH")
+    )
+    if opposing_formation:
+        unmet.append(f"Pola Multi-Candle Melawan: {m15_methods.chart_formation.explanation_id}")
+
+    opposing_exhaustion = (
+        (eval_dir == "BUY" and m15_methods.exhaustion_warning == "BULLISH_EXHAUSTION")
+        or (eval_dir == "SELL" and m15_methods.exhaustion_warning == "BEARISH_EXHAUSTION")
+    )
+    if opposing_exhaustion:
+        unmet.append("Kelelahan tren (overextended >2.2 ATR dari EMA 50) — hindari mengejar pucuk/dasar, tunggu pullback.")
+
+    weak_candle_close = (
+        (eval_dir == "BUY" and m15.candle_clv < 0.35)
+        or (eval_dir == "SELL" and m15.candle_clv > 0.65)
+    )
+    if weak_candle_close:
+        unmet.append(
+            f"Penutupan candle M15 menolak arah {eval_dir} (CLV={m15.candle_clv:.2f}) — tunggu konfirmasi penutupan lebih tegas."
+        )
+
+    # Catat bukti pendukung Smart Money / Formasi yang searah
+    if (eval_dir == "BUY" and m15_methods.smart_money.bias == "BULLISH") or (
+        eval_dir == "SELL" and m15_methods.smart_money.bias == "BEARISH"
+    ):
+        supporting.append(f"Smart Money M15 searah: {m15_methods.smart_money.explanation_id}")
+    if (eval_dir == "BUY" and m15_methods.chart_formation.bias == "BULLISH") or (
+        eval_dir == "SELL" and m15_methods.chart_formation.bias == "BEARISH"
+    ):
+        supporting.append(f"Formasi Grafik M15 searah: {m15_methods.chart_formation.explanation_id}")
 
     # Cek konflik langsung H4 vs H1 (berlawanan tegas BULLISH vs BEARISH)
     h4_h1_direct_conflict = (
@@ -514,13 +608,26 @@ def generate_signal(
         evidence_score += int(round(selected_vote.score * 0.2))
     if m15_methods.composite_bias == expected_bias:
         evidence_score += 10
-    if opposing_reversal or market_untradable or h4_h1_direct_conflict:
+    if (eval_dir == "BUY" and m15_methods.smart_money.bias == "BULLISH") or (
+        eval_dir == "SELL" and m15_methods.smart_money.bias == "BEARISH"
+    ):
+        evidence_score += 5
+    hard_block = (
+        opposing_reversal
+        or opposing_smc
+        or opposing_formation
+        or opposing_exhaustion
+        or weak_candle_close
+        or market_untradable
+        or h4_h1_direct_conflict
+    )
+    if hard_block:
         evidence_score = max(0, evidence_score - 35)
     evidence_score = max(0, min(100, evidence_score))
 
     # 6. Keputusan akhir berdasarkan mode kecepatan keputusan (responsif vs konservatif)
     speed_mode = getattr(strat_cfg, "decision_speed", "responsif").lower()
-    if market_untradable or h4_h1_direct_conflict or opposing_reversal or not risk_eval.approved:
+    if hard_block or not risk_eval.approved:
         final_status = "WAIT"
         confirmation_level = "PASAR CHOPPY (WAIT)" if market_untradable else "BELUM TERPENUHI"
     elif candidate_dir is not None and rules_passed == rules_total:
@@ -606,7 +713,7 @@ def generate_signal(
             f"RR efektif 1:{risk_eval.effective_rr:.2f}."
         )
 
-    return SignalResult(
+    result = SignalResult(
         pair=spec.symbol,
         timestamp_utc=last_ts,
         timestamp_wib=_format_wib_opt(last_ts),
@@ -641,3 +748,8 @@ def generate_signal(
         risk_evaluation=risk_eval,
         data_valid=True,
     )
+    _SIGNAL_CACHE[sig_cache_key] = result
+    _SIGNAL_CACHE.move_to_end(sig_cache_key)
+    while len(_SIGNAL_CACHE) > _SIGNAL_CACHE_MAX:
+        _SIGNAL_CACHE.popitem(last=False)
+    return result

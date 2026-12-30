@@ -73,6 +73,27 @@ class DivergenceState:
 
 
 @dataclass
+class ChartFormationState:
+    """Pola grafik multi-candle (Double Top, Double Bottom, Volatility Squeeze)."""
+
+    formation: str  # "DOUBLE_TOP_BEARISH", "DOUBLE_BOTTOM_BULLISH", "VOLATILITY_SQUEEZE", "NONE"
+    bias: str  # "BULLISH", "BEARISH", "NETRAL"
+    key_level: Optional[float] = None
+    explanation_id: str = ""
+
+
+@dataclass
+class SmartMoneySignal:
+    """Sinyal Smart Money / Price Action institusional (Liquidity Sweep & Fair Value Gap / Displacement)."""
+
+    event: str  # "LIQUIDITY_SWEEP_HIGH", "LIQUIDITY_SWEEP_LOW", "BULLISH_FVG", "BEARISH_FVG", "NONE"
+    bias: str  # "BULLISH", "BEARISH", "NETRAL"
+    zone_low: Optional[float] = None
+    zone_high: Optional[float] = None
+    explanation_id: str = ""
+
+
+@dataclass
 class ChartMethodsSummary:
     timeframe: str
     patterns: List[ChartPatternSignal] = field(default_factory=list)
@@ -88,11 +109,38 @@ class ChartMethodsSummary:
     regime: MarketRegimeState = field(
         default_factory=lambda: MarketRegimeState("SIDEWAYS_RANGE", True, 0.3, "")
     )
+    chart_formation: ChartFormationState = field(
+        default_factory=lambda: ChartFormationState("NONE", "NETRAL", None, "Tidak ada pola multi-candle ekstrem.")
+    )
+    smart_money: SmartMoneySignal = field(
+        default_factory=lambda: SmartMoneySignal("NONE", "NETRAL", None, None, "Tidak ada liquidity sweep/FVG aktif.")
+    )
+    candle_clv: float = 0.5  # Close Location Value 0..1
+    exhaustion_warning: str = "NONE"  # "BULLISH_EXHAUSTION", "BEARISH_EXHAUSTION", "NONE"
     early_reversal_warning: str = "NONE"  # "BEARISH_REVERSAL_RISK", "BULLISH_REVERSAL_RISK", "NONE"
     early_reversal_reasons: List[str] = field(default_factory=list)
     composite_bias: str = "NETRAL"  # "BULLISH", "BEARISH", "NETRAL"
     composite_score: int = 0
     summary_id: str = ""
+
+
+def _find_confirmed_swings_vec(
+    highs: np.ndarray, lows: np.ndarray, w: int = 3
+) -> Tuple[List[Tuple[int, float]], List[Tuple[int, float]]]:
+    """Deteksi indeks swing high & swing low historis secara vektor (bebas look-ahead, sangat cepat)."""
+    n = len(highs)
+    win = 2 * w + 1
+    if n <= win:
+        return [], []
+    hi_w = np.lib.stride_tricks.sliding_window_view(highs[:-1], win)
+    lo_w = np.lib.stride_tricks.sliding_window_view(lows[:-1], win)
+    ch = highs[w : n - w - 1]
+    cl = lows[w : n - w - 1]
+    sh_mask = (ch == hi_w.max(axis=1)) & (ch > highs[w - 1 : n - w - 2])
+    sl_mask = (cl == lo_w.min(axis=1)) & (cl < lows[w - 1 : n - w - 2])
+    sh_list = [(int(i) + w, float(highs[int(i) + w])) for i in np.flatnonzero(sh_mask)]
+    sl_list = [(int(i) + w, float(lows[int(i) + w])) for i in np.flatnonzero(sl_mask)]
+    return sh_list, sl_list
 
 
 def _near_level(price: float, level: Optional[float], atr: float, mult: float = 0.8) -> bool:
@@ -347,16 +395,7 @@ def detect_market_structure(
     sub = df_ind.iloc[-lookback:].reset_index(drop=True)
     highs = sub["high"].to_numpy(dtype=float)
     lows = sub["low"].to_numpy(dtype=float)
-    n = len(sub)
-    w = swing_window
-
-    sh_list: List[tuple[int, float]] = []
-    sl_list: List[tuple[int, float]] = []
-    for i in range(w, n - w - 1):
-        if highs[i] == highs[i - w : i + w + 1].max() and highs[i] > highs[i - 1]:
-            sh_list.append((i, float(highs[i])))
-        if lows[i] == lows[i - w : i + w + 1].min() and lows[i] < lows[i - 1]:
-            sl_list.append((i, float(lows[i])))
+    sh_list, sl_list = _find_confirmed_swings_vec(highs, lows, w=swing_window)
 
     if len(sh_list) < 2 or len(sl_list) < 2:
         return MarketStructureState(
@@ -619,9 +658,13 @@ def detect_rsi_divergence(df_ind: pd.DataFrame, lookback: int = 45) -> Divergenc
     rsis = sub["rsi_14"].ffill().to_numpy(dtype=float)
     n = len(sub)
     w = 2
-
-    sh_idx = [i for i in range(w, n - w) if highs[i] == highs[i - w : i + w + 1].max()]
-    sl_idx = [i for i in range(w, n - w) if lows[i] == lows[i - w : i + w + 1].min()]
+    win = 2 * w + 1
+    if n < win:
+        return DivergenceState("NONE", "Data RSI belum cukup untuk deteksi divergensi.")
+    hi_w = np.lib.stride_tricks.sliding_window_view(highs, win)
+    lo_w = np.lib.stride_tricks.sliding_window_view(lows, win)
+    sh_idx = [int(i) + w for i in np.flatnonzero(highs[w : n - w] == hi_w.max(axis=1))]
+    sl_idx = [int(i) + w for i in np.flatnonzero(lows[w : n - w] == lo_w.min(axis=1))]
 
     if len(sh_idx) >= 2:
         i1, i2 = sh_idx[-2], sh_idx[-1]
@@ -644,12 +687,177 @@ def detect_rsi_divergence(df_ind: pd.DataFrame, lookback: int = 45) -> Divergenc
     return DivergenceState("NONE", "Tidak ada divergensi RSI yang aktif.")
 
 
+def detect_chart_formations(
+    df_ind: pd.DataFrame, lookback: int = 90
+) -> ChartFormationState:
+    """Deteksi pola grafik multi-bar klasik: Double Top (M), Double Bottom (W), dan Volatility Squeeze."""
+    if len(df_ind) < 35:
+        return ChartFormationState("NONE", "NETRAL", None, "Data belum cukup untuk pola multi-candle.")
+
+    sub = df_ind.iloc[-lookback:].reset_index(drop=True)
+    highs = sub["high"].to_numpy(dtype=float)
+    lows = sub["low"].to_numpy(dtype=float)
+    closes = sub["close"].to_numpy(dtype=float)
+    atr_col = sub["atr_14"].dropna() if "atr_14" in sub.columns else pd.Series(dtype=float)
+    atr = float(atr_col.iloc[-1]) if len(atr_col) > 0 else float(np.median(highs - lows))
+    if atr <= 0:
+        return ChartFormationState("NONE", "NETRAL", None, "ATR nol.")
+
+    n = len(sub)
+    last_close = float(closes[-1])
+    sh_list, sl_list = _find_confirmed_swings_vec(highs, lows, w=3)
+
+    # 1. Double Top (M-pattern): 2 puncak hampir sejajar (<= 0.5 ATR), berjarak >= 6 bar, dengan lembah neckline jelas
+    if len(sh_list) >= 2:
+        (i1, p1), (i2, p2) = sh_list[-2], sh_list[-1]
+        if (i2 - i1) >= 6 and (n - 1 - i2) <= 25 and abs(p2 - p1) <= 0.50 * atr:
+            neckline = float(lows[i1 : i2 + 1].min())
+            depth = min(p1, p2) - neckline
+            if depth >= 0.9 * atr and last_close <= (min(p1, p2) - 0.55 * depth):
+                broke = last_close < neckline
+                return ChartFormationState(
+                    "DOUBLE_TOP_BEARISH",
+                    "BEARISH",
+                    round(neckline, 5),
+                    (
+                        f"Double Top (Pola M) terkonfirmasi menembus neckline {neckline:.5f} — tekanan turun kuat."
+                        if broke
+                        else f"Double Top (Pola M) terbentuk di area puncak {max(p1, p2):.5f} mengarah ke neckline {neckline:.5f} — rawan turun."
+                    ),
+                )
+
+    # 2. Double Bottom (W-pattern): 2 lembah hampir sejajar (<= 0.5 ATR), berjarak >= 6 bar, dengan puncak neckline jelas
+    if len(sl_list) >= 2:
+        (i1, l1), (i2, l2) = sl_list[-2], sl_list[-1]
+        if (i2 - i1) >= 6 and (n - 1 - i2) <= 25 and abs(l2 - l1) <= 0.50 * atr:
+            neckline = float(highs[i1 : i2 + 1].max())
+            depth = neckline - max(l1, l2)
+            if depth >= 0.9 * atr and last_close >= (max(l1, l2) + 0.55 * depth):
+                broke = last_close > neckline
+                return ChartFormationState(
+                    "DOUBLE_BOTTOM_BULLISH",
+                    "BULLISH",
+                    round(neckline, 5),
+                    (
+                        f"Double Bottom (Pola W) terkonfirmasi menembus neckline {neckline:.5f} — tekanan naik kuat."
+                        if broke
+                        else f"Double Bottom (Pola W) terbentuk di area dasar {min(l1, l2):.5f} mengarah ke neckline {neckline:.5f} — potensi naik."
+                    ),
+                )
+
+    # 3. Volatility Squeeze (kompresi rentang 6 candle terakhir < 65% median ATR 50 bar -> energi breakout)
+    if len(atr_col) >= 25:
+        med_atr = float(atr_col.tail(50).median())
+        recent_ranges = float(np.mean(highs[-6:] - lows[-6:]))
+        if med_atr > 0 and recent_ranges < med_atr * 0.65:
+            return ChartFormationState(
+                "VOLATILITY_SQUEEZE",
+                "NETRAL",
+                round(last_close, 5),
+                "Volatility Squeeze (kompresi sempit): energi pasar sedang mengumpul, siap-siap breakout tajam — tunggu penutupan candle penembusan.",
+            )
+
+    return ChartFormationState("NONE", "NETRAL", None, "Tidak ada pola multi-candle Double Top/Bottom/Squeeze aktif.")
+
+
+def detect_smart_money_signals(
+    df_ind: pd.DataFrame,
+    structure: MarketStructureState,
+) -> SmartMoneySignal:
+    """Deteksi Liquidity Sweep (Stop Hunt) dan Fair Value Gap (FVG / Displacement 3-candle)."""
+    if len(df_ind) < 10:
+        return SmartMoneySignal("NONE", "NETRAL", None, None, "Data belum cukup untuk analisa Smart Money.")
+
+    last = df_ind.iloc[-1]
+    o_n, h_n, l_n, c_n = float(last["open"]), float(last["high"]), float(last["low"]), float(last["close"])
+    rng = max(h_n - l_n, 1e-9)
+    atr = float(last["atr_14"]) if ("atr_14" in df_ind.columns and pd.notna(last["atr_14"]) and float(last["atr_14"]) > 0) else rng
+    upper_wick = h_n - max(o_n, c_n)
+    lower_wick = min(o_n, c_n) - l_n
+
+    # 1. Liquidity Sweep (Stop Hunt): ekor menyapu swing high/low sebelumnya lalu ditutup balik masuk
+    prior_high = float(df_ind["high"].iloc[-16:-1].max())
+    prior_low = float(df_ind["low"].iloc[-16:-1].min())
+    ref_hi = structure.last_swing_high or prior_high
+    ref_lo = structure.last_swing_low or prior_low
+
+    if h_n > ref_hi + 0.12 * atr and c_n < ref_hi and upper_wick >= 0.38 * rng:
+        return SmartMoneySignal(
+            "LIQUIDITY_SWEEP_HIGH",
+            "BEARISH",
+            round(ref_hi, 5),
+            round(h_n, 5),
+            f"Liquidity Sweep Atas (Stop Hunt) di atas {ref_hi:.5f} dengan penolakan ekor panjang — pembeli terjebak, rawan turun!",
+        )
+    if l_n < ref_lo - 0.12 * atr and c_n > ref_lo and lower_wick >= 0.38 * rng:
+        return SmartMoneySignal(
+            "LIQUIDITY_SWEEP_LOW",
+            "BULLISH",
+            round(l_n, 5),
+            round(ref_lo, 5),
+            f"Liquidity Sweep Bawah (Stop Hunt) di bawah {ref_lo:.5f} dengan penolakan ekor panjang — penjual terjebak, potensi memantul naik!",
+        )
+
+    # 2. Fair Value Gap (FVG / Imbalance 3-candle terbaru dalam 4 bar terakhir)
+    highs = df_ind["high"].iloc[-6:].to_numpy(dtype=float)
+    lows = df_ind["low"].iloc[-6:].to_numpy(dtype=float)
+    for k in range(len(highs) - 1, 1, -1):
+        # Bullish FVG: low[k] > high[k-2]
+        if lows[k] > highs[k - 2] + 0.15 * atr and c_n >= highs[k - 2]:
+            return SmartMoneySignal(
+                "BULLISH_FVG",
+                "BULLISH",
+                round(float(highs[k - 2]), 5),
+                round(float(lows[k]), 5),
+                f"Bullish Fair Value Gap (Imbalance) di zona {highs[k - 2]:.5f}–{lows[k]:.5f}: dorongan beli institusional terdeteksi.",
+            )
+        # Bearish FVG: high[k] < low[k-2]
+        if highs[k] < lows[k - 2] - 0.15 * atr and c_n <= lows[k - 2]:
+            return SmartMoneySignal(
+                "BEARISH_FVG",
+                "BEARISH",
+                round(float(highs[k]), 5),
+                round(float(lows[k - 2]), 5),
+                f"Bearish Fair Value Gap (Imbalance) di zona {highs[k]:.5f}–{lows[k - 2]:.5f}: dorongan jual institusional terdeteksi.",
+            )
+
+    return SmartMoneySignal("NONE", "NETRAL", None, None, "Tidak ada Liquidity Sweep atau Fair Value Gap aktif.")
+
+
+def detect_candle_quality_and_exhaustion(df_ind: pd.DataFrame) -> Tuple[float, str]:
+    """Hitung Close Location Value (0..1) dan deteksi kelelahan tren (overextension > 2.2 ATR + 4 candle searah)."""
+    if len(df_ind) < 6:
+        return 0.5, "NONE"
+    last = df_ind.iloc[-1]
+    h_n, l_n, c_n = float(last["high"]), float(last["low"]), float(last["close"])
+    rng = h_n - l_n
+    clv = ((c_n - l_n) / rng) if rng > 1e-12 else 0.5
+
+    atr = float(last["atr_14"]) if ("atr_14" in df_ind.columns and pd.notna(last["atr_14"])) else 0.0
+    ema50 = float(last["ema_50"]) if ("ema_50" in df_ind.columns and pd.notna(last["ema_50"])) else c_n
+    if atr <= 0:
+        return round(clv, 3), "NONE"
+
+    tail4 = df_ind.iloc[-4:]
+    closes4 = tail4["close"].to_numpy(dtype=float)
+    opens4 = tail4["open"].to_numpy(dtype=float)
+    all_bull = bool(np.all(closes4 > opens4))
+    all_bear = bool(np.all(closes4 < opens4))
+
+    dist_ema50 = c_n - ema50
+    if all_bull and dist_ema50 > 2.2 * atr:
+        return round(clv, 3), "BULLISH_EXHAUSTION"
+    if all_bear and (-dist_ema50) > 2.2 * atr:
+        return round(clv, 3), "BEARISH_EXHAUSTION"
+    return round(clv, 3), "NONE"
+
+
 def analyze_chart_methods(
     df_ind: pd.DataFrame,
     timeframe: str,
     sr: Optional[SupportResistanceResult] = None,
 ) -> ChartMethodsSummary:
-    """Gabungkan seluruh metode baca grafik kontekstual (dengan smart caching)."""
+    """Gabungkan seluruh metode baca grafik kontekstual + Smart Money + Formasi Multi-Bar (dengan smart caching)."""
     n = len(df_ind)
     cache_key = (
         timeframe,
@@ -671,6 +879,9 @@ def analyze_chart_methods(
     divergence = detect_rsi_divergence(df_ind)
     pa_event = detect_price_action_events(df_ind, sr_obj, structure)
     regime = classify_market_regime(df_ind, structure, sr_obj)
+    formation = detect_chart_formations(df_ind)
+    smart_money = detect_smart_money_signals(df_ind, structure)
+    clv, exhaustion = detect_candle_quality_and_exhaustion(df_ind)
 
     score = 0
     bear_rev_reasons: List[str] = []
@@ -700,6 +911,32 @@ def analyze_chart_methods(
         score -= 2
         if pa_event.event_type == "FALSE_BREAKOUT_UP":
             bear_rev_reasons.append("False Breakout Atas (Bull Trap)")
+
+    # Skor dari Pola Multi-Candle (Double Top / Double Bottom)
+    if formation.formation == "DOUBLE_TOP_BEARISH":
+        score -= 3
+        bear_rev_reasons.append("Double Top (Pola M — rawan berbalik turun)")
+    elif formation.formation == "DOUBLE_BOTTOM_BULLISH":
+        score += 3
+        bull_rev_reasons.append("Double Bottom (Pola W — potensi berbalik naik)")
+
+    # Skor dari Smart Money (Liquidity Sweep & Fair Value Gap)
+    if smart_money.event == "LIQUIDITY_SWEEP_HIGH":
+        score -= 3
+        bear_rev_reasons.append("Liquidity Sweep Atas (Stop Hunt — jebakan pembeli)")
+    elif smart_money.event == "LIQUIDITY_SWEEP_LOW":
+        score += 3
+        bull_rev_reasons.append("Liquidity Sweep Bawah (Stop Hunt — jebakan penjual)")
+    elif smart_money.event == "BULLISH_FVG":
+        score += 1
+    elif smart_money.event == "BEARISH_FVG":
+        score -= 1
+
+    # Peringatan kelelahan tren (Exhaustion -> jangan kejar pucuk/dasar!)
+    if exhaustion == "BULLISH_EXHAUSTION":
+        bear_rev_reasons.append("Kelelahan reli naik (>2.2 ATR dari EMA 50, 4 candle hijau berturut-turut)")
+    elif exhaustion == "BEARISH_EXHAUSTION":
+        bull_rev_reasons.append("Kelelahan penurunan (>2.2 ATR di bawah EMA 50, 4 candle merah berturut-turut)")
 
     # Skor dari Struktur Pasar
     if structure.structure == "UPTREND_HH_HL":
@@ -757,9 +994,11 @@ def analyze_chart_methods(
     composite_bias = "BULLISH" if score >= 2 else ("BEARISH" if score <= -2 else "NETRAL")
     pat_names = ", ".join(p.name for p in patterns) if patterns else "Tidak ada pola ekstrem"
     pa_tag = f" | PA: {pa_event.event_type}" if pa_event.event_type != "NONE" else ""
+    sm_tag = f" | SMC: {smart_money.event}" if smart_money.event != "NONE" else ""
+    fm_tag = f" | Formasi: {formation.formation}" if formation.formation != "NONE" else ""
     summary = (
         f"[{timeframe}] Regime: {regime.regime} | Struktur: {structure.structure} ({structure.event}) | "
-        f"Pola: {pat_names}{pa_tag} | Divergensi: {divergence.status} | Bias: {composite_bias} ({score:+d})."
+        f"Pola: {pat_names}{pa_tag}{sm_tag}{fm_tag} | Divergensi: {divergence.status} | Bias: {composite_bias} ({score:+d})."
     )
 
     result = ChartMethodsSummary(
@@ -769,6 +1008,10 @@ def analyze_chart_methods(
         divergence=divergence,
         price_action=pa_event,
         regime=regime,
+        chart_formation=formation,
+        smart_money=smart_money,
+        candle_clv=clv,
+        exhaustion_warning=exhaustion,
         early_reversal_warning=early_warning,
         early_reversal_reasons=early_reasons,
         composite_bias=composite_bias,

@@ -125,3 +125,85 @@ def test_risk_manager_rejects_nan_prices_cleanly():
     res = evaluate_trade_risk("EURUSD", "BUY", float("nan"), 1.0800, 1.0950)
     assert res.approved is False
     assert len(res.rejection_reasons) > 0
+
+
+def test_detects_liquidity_sweep_fvg_double_top_and_exhaustion():
+    from chart_methods import (
+        detect_candle_quality_and_exhaustion,
+        detect_chart_formations,
+        detect_market_structure,
+        detect_smart_money_signals,
+    )
+
+    # 1. Liquidity Sweep High (Stop Hunt)
+    df_sw = _make_df(45, drift=0.0020)
+    prior_hi = float(df_sw["high"].iloc[-16:-1].max())
+    df_sw.loc[44, ["open", "high", "low", "close"]] = [
+        prior_hi - 0.0005,
+        prior_hi + 0.0025,
+        prior_hi - 0.0008,
+        prior_hi - 0.0004,
+    ]
+    ind_sw = compute_indicators(df_sw)
+    st_sw = detect_market_structure(ind_sw)
+    sm_sw = detect_smart_money_signals(ind_sw, st_sw)
+    assert sm_sw.event == "LIQUIDITY_SWEEP_HIGH"
+    assert sm_sw.bias == "BEARISH"
+
+    # 2. Bullish Fair Value Gap (3-candle displacement)
+    df_fvg = _make_df(45, drift=0.0010)
+    base_p = float(df_fvg["close"].iloc[41])
+    df_fvg.loc[42, ["open", "high", "low", "close"]] = [base_p, base_p + 0.0005, base_p - 0.0002, base_p + 0.0004]
+    df_fvg.loc[43, ["open", "high", "low", "close"]] = [base_p + 0.0004, base_p + 0.0038, base_p + 0.0004, base_p + 0.0036]
+    df_fvg.loc[44, ["open", "high", "low", "close"]] = [base_p + 0.0036, base_p + 0.0044, base_p + 0.0026, base_p + 0.0042]
+    ind_fvg = compute_indicators(df_fvg)
+    sm_fvg = detect_smart_money_signals(ind_fvg, detect_market_structure(ind_fvg))
+    assert sm_fvg.event == "BULLISH_FVG"
+    assert sm_fvg.bias == "BULLISH"
+
+    # 3. Double Top (M-pattern)
+    df_dt = _make_df(65, drift=0.0)
+    # Buat 2 puncak simetris di index 25 & 45 (1.1000) dengan lembah di index 35 (1.0920)
+    prices = np.full(65, 1.0950)
+    for idx in range(15, 26):
+        prices[idx] = 1.0950 + (idx - 15) * 0.0005
+    for idx in range(26, 36):
+        prices[idx] = 1.1000 - (idx - 25) * 0.0008
+    for idx in range(36, 46):
+        prices[idx] = 1.0920 + (idx - 35) * 0.0008
+    for idx in range(46, 65):
+        prices[idx] = max(1.0905, 1.1000 - (idx - 45) * 0.00055)
+    df_dt["close"] = prices
+    df_dt["open"] = np.roll(prices, 1)
+    df_dt.loc[0, "open"] = prices[0]
+    df_dt["high"] = np.maximum(df_dt["open"], df_dt["close"]) + 0.0002
+    df_dt["low"] = np.minimum(df_dt["open"], df_dt["close"]) - 0.0002
+    fm = detect_chart_formations(compute_indicators(df_dt))
+    assert fm.formation == "DOUBLE_TOP_BEARISH"
+    assert fm.bias == "BEARISH"
+
+    # 4. Bullish Exhaustion (4 green candles > 2.2 ATR above EMA 50)
+    df_ex = _make_df(60, drift=0.0)
+    p0 = float(df_ex["close"].iloc[55])
+    for step, idx in enumerate([56, 57, 58, 59], start=1):
+        o = p0 + (step - 1) * 0.0018
+        c = p0 + step * 0.0018
+        df_ex.loc[idx, ["open", "high", "low", "close"]] = [o, c + 0.0002, o - 0.0001, c]
+    clv, ex_flag = detect_candle_quality_and_exhaustion(compute_indicators(df_ex))
+    assert clv > 0.7
+    assert ex_flag == "BULLISH_EXHAUSTION"
+
+
+def test_signal_cache_returns_fast_and_identical_result():
+    import time
+    from data_feed import CSVDataFeed
+    from strategy import clear_signal_cache, generate_signal
+
+    clear_signal_cache()
+    mtf = CSVDataFeed().get_multi_timeframe("EURUSD", limit=200)
+    sig1 = generate_signal("EURUSD", mtf)
+    t0 = time.perf_counter()
+    sig2 = generate_signal("EURUSD", mtf)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert sig1 is sig2
+    assert dt_ms < 5.0

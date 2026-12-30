@@ -29,10 +29,18 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
+import chart_methods as _chart_methods_mod
 import data_feed as _data_feed_mod
+import indicators as _indicators_mod
 import journal as _journal_mod
+import strategies as _strategies_mod
+import strategy as _strategy_mod
 
 # Pastikan hot-reload Streamlit Cloud selalu memuat modul terbaru saat git push
+if not hasattr(_indicators_mod.TrendSnapshot, "candle_clv"):
+    _indicators_mod = importlib.reload(_indicators_mod)
+if not hasattr(_chart_methods_mod, "detect_smart_money_signals"):
+    _chart_methods_mod = importlib.reload(_chart_methods_mod)
 if not hasattr(_data_feed_mod, "clear_data_feed_caches") or not hasattr(
     _data_feed_mod.PublicAPIDataFeed, "_fetch_binance_vision_ohlcv"
 ):
@@ -41,6 +49,9 @@ if not hasattr(_journal_mod, "GitHubGistJournalSync") or not hasattr(
     _journal_mod, "parse_mt5_report_file"
 ):
     _journal_mod = importlib.reload(_journal_mod)
+if not hasattr(_strategy_mod, "clear_signal_cache"):
+    _strategies_mod = importlib.reload(_strategies_mod)
+    _strategy_mod = importlib.reload(_strategy_mod)
 
 from ai_assistant import (
     AssistantContext,
@@ -94,7 +105,7 @@ from news_calendar import (
     load_calendar_from_csv,
 )
 from risk_manager import evaluate_trade_risk
-from strategy import SignalResult, generate_signal
+from strategy import SignalResult, clear_signal_cache, generate_signal
 from trade_planner import (
     OpenPositionAdvice,
     TradeSetupPlan,
@@ -714,6 +725,7 @@ def main() -> None:
         force_refresh_now = st.button("🔄 Segarkan Harga, Berita & Sinyal", width="stretch")
         if force_refresh_now:
             clear_data_feed_caches()
+            clear_signal_cache()
 
         if st.session_state["data_source_mode"] == "public_api":
             spec_sb = get_pair_spec(selected_pair)

@@ -150,6 +150,9 @@ class TrendSnapshot:
     volatility_regime: str  # "RENDAH", "NORMAL", "TINGGI"
     sr: SupportResistanceResult
     efficiency_ratio: float = 0.5  # 0 (sangat choppy) .. 1 (tren sangat mulus)
+    ema_fast_slope: float = 0.0  # Kemiringan EMA 20 (positif = naik, negatif = turun)
+    macd_hist_prev: float = 0.0  # Histogram MACD 1 candle sebelumnya (cek akselerasi)
+    candle_clv: float = 0.5  # Close Location Value 0..1 (1 = tutup di puncak, 0 = di dasar)
 
 
 def _wilder_rma(series: pd.Series, period: int) -> pd.Series:
@@ -302,9 +305,12 @@ def _try_incremental_update(
 
 
 def compute_indicators(
-    df: pd.DataFrame, config: Optional[IndicatorConfig] = None
+    df: pd.DataFrame,
+    config: Optional[IndicatorConfig] = None,
+    *,
+    copy: bool = True,
 ) -> pd.DataFrame:
-    """Tambahkan semua kolom indikator teknikal ke salinan DataFrame OHLCV (dengan caching cerdas)."""
+    """Tambahkan semua kolom indikator teknikal ke DataFrame OHLCV (dengan caching cerdas & opsi zero-copy)."""
     cfg = config or IndicatorConfig()
     cfg_k = _cfg_tuple(cfg)
     fp = _df_fingerprint(df, cfg_k)
@@ -312,12 +318,12 @@ def compute_indicators(
     cached = _INDICATOR_CACHE.get(fp)
     if cached is not None:
         _INDICATOR_CACHE.move_to_end(fp)
-        return cached.copy()
+        return cached.copy() if copy else cached
 
     inc = _try_incremental_update(df, cfg, cfg_k)
     if inc is not None:
         _cache_put(_INDICATOR_CACHE, fp, inc)
-        return inc.copy()
+        return inc.copy() if copy else inc
 
     out = df.copy()
     close = out["close"]
@@ -353,7 +359,7 @@ def compute_indicators(
     out["efficiency_ratio"] = compute_efficiency_ratio(close, period=20)
 
     _cache_put(_INDICATOR_CACHE, fp, out)
-    return out.copy()
+    return out.copy() if copy else out
 
 
 def _cluster_levels(
@@ -410,18 +416,27 @@ def detect_support_resistance(
 
     highs = window_df["high"].to_numpy(dtype=float)
     lows = window_df["low"].to_numpy(dtype=float)
-    timestamps = window_df["timestamp"]
+    timestamps = window_df["timestamp"].to_numpy()
 
     swing_highs: List[tuple] = []
     swing_lows: List[tuple] = []
 
-    for i in range(w, n - w - 1):
-        local_high = highs[i - w : i + w + 1].max()
-        local_low = lows[i - w : i + w + 1].min()
-        if highs[i] == local_high and highs[i] > highs[i - 1] and highs[i] >= highs[i + 1]:
-            swing_highs.append((float(highs[i]), timestamps.iloc[i]))
-        if lows[i] == local_low and lows[i] < lows[i - 1] and lows[i] <= lows[i + 1]:
-            swing_lows.append((float(lows[i]), timestamps.iloc[i]))
+    win_size = 2 * w + 1
+    if n > win_size:
+        # Deteksi swing historis terkonfirmasi secara vektor (tanpa loop Python per bar, 0 look-ahead)
+        hi_win = np.lib.stride_tricks.sliding_window_view(highs[:-1], win_size)
+        lo_win = np.lib.stride_tricks.sliding_window_view(lows[:-1], win_size)
+        center_h = highs[w : n - w - 1]
+        center_l = lows[w : n - w - 1]
+        is_sh = (center_h == hi_win.max(axis=1)) & (center_h > highs[w - 1 : n - w - 2]) & (center_h >= highs[w + 1 : n - w])
+        is_sl = (center_l == lo_win.min(axis=1)) & (center_l < lows[w - 1 : n - w - 2]) & (center_l <= lows[w + 1 : n - w])
+
+        for idx in np.flatnonzero(is_sh):
+            pos = int(idx) + w
+            swing_highs.append((float(highs[pos]), pd.Timestamp(timestamps[pos])))
+        for idx in np.flatnonzero(is_sl):
+            pos = int(idx) + w
+            swing_lows.append((float(lows[pos]), pd.Timestamp(timestamps[pos])))
 
     atr_val = (
         float(window_df["atr_14"].dropna().iloc[-1])
@@ -558,6 +573,14 @@ def summarize_timeframe(
 
     sr = detect_support_resistance(df_ind, cfg)
 
+    # Kemiringan EMA 20 (3 bar terakhir) & Close Location Value (kualitas penutupan candle)
+    ema_prev3 = float(df_ind["ema_20"].iloc[-4]) if len(df_ind) >= 4 and pd.notna(df_ind["ema_20"].iloc[-4]) else ema_fast
+    ema_fast_slope = (ema_fast - ema_prev3) / atr if atr > 0 else 0.0
+    hi_last = float(last["high"])
+    lo_last = float(last["low"])
+    rng_last = hi_last - lo_last
+    candle_clv = ((close_p - lo_last) / rng_last) if rng_last > 1e-12 else 0.5
+
     return TrendSnapshot(
         timeframe=timeframe,
         close_price=close_p,
@@ -577,4 +600,7 @@ def summarize_timeframe(
         volatility_regime=volatility_regime,
         sr=sr,
         efficiency_ratio=round(er_val, 3),
+        ema_fast_slope=round(ema_fast_slope, 3),
+        macd_hist_prev=prev_hist,
+        candle_clv=round(candle_clv, 3),
     )

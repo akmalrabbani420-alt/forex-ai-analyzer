@@ -100,11 +100,20 @@ def evaluate_trend_following(
     else:
         blockers.append(f"RSI M15 ({m15.rsi:.1f}) di luar zona sehat.")
 
-    if (want == "BUY" and m15.macd_hist > 0) or (want == "SELL" and m15.macd_hist < 0):
+    if (want == "BUY" and m15.macd_hist > 0 and m15.macd_hist >= m15.macd_hist_prev) or (
+        want == "SELL" and m15.macd_hist < 0 and m15.macd_hist <= m15.macd_hist_prev
+    ):
         score += 10
-        reasons.append("MACD histogram searah tren.")
+        reasons.append("MACD histogram searah & berakselerasi mengikuti tren.")
     else:
-        blockers.append("MACD histogram belum searah.")
+        blockers.append("MACD histogram belum searah atau mulai menyusut.")
+
+    if (want == "BUY" and m15.ema_fast_slope < -0.05) or (want == "SELL" and m15.ema_fast_slope > 0.05):
+        blockers.append("Kemiringan EMA 20 M15 mulai berbalik melawan arah tren.")
+    if (want == "BUY" and m15_m.exhaustion_warning == "BULLISH_EXHAUSTION") or (
+        want == "SELL" and m15_m.exhaustion_warning == "BEARISH_EXHAUSTION"
+    ):
+        blockers.append("Tren sedang kelelahan (overextended) — tunggu koreksi terlebih dahulu.")
 
     direction = want if (score >= 80 and len(blockers) == 0) else "WAIT"
     return StrategyVote("trend_following", STRATEGY_LABELS_ID["trend_following"], direction, score, True, reasons, blockers)
@@ -186,9 +195,27 @@ def evaluate_sr_price_action(
 
     confirmed_pats = [p for p in m15_m.patterns if p.context_confirmed and p.bias in ("BULLISH", "BEARISH")]
     pa = m15_m.price_action
+    sm = m15_m.smart_money
+    fm = m15_m.chart_formation
 
     cand = None
-    if pa.event_type == "FALSE_BREAKOUT_DOWN":
+    if sm.event == "LIQUIDITY_SWEEP_LOW":
+        cand = "BUY"
+        score += 45
+        reasons.append(sm.explanation_id)
+    elif sm.event == "LIQUIDITY_SWEEP_HIGH":
+        cand = "SELL"
+        score += 45
+        reasons.append(sm.explanation_id)
+    elif fm.formation == "DOUBLE_BOTTOM_BULLISH":
+        cand = "BUY"
+        score += 42
+        reasons.append(fm.explanation_id)
+    elif fm.formation == "DOUBLE_TOP_BEARISH":
+        cand = "SELL"
+        score += 42
+        reasons.append(fm.explanation_id)
+    elif pa.event_type == "FALSE_BREAKOUT_DOWN":
         cand = "BUY"
         score += 40
         reasons.append(pa.explanation_id)
@@ -202,7 +229,7 @@ def evaluate_sr_price_action(
         score += 40 if strongest.strength == "KUAT" else 30
         reasons.append(f"Pola kontekstual {strongest.name} ({strongest.location_note}).")
     else:
-        blockers.append("Tidak ada pola candlestick terkonfirmasi konteks di zona Support/Resistance.")
+        blockers.append("Tidak ada pola candlestick/Liquidity Sweep/Double Top-Bottom terkonfirmasi di zona S/R.")
         return StrategyVote("sr_price_action", STRATEGY_LABELS_ID["sr_price_action"], "WAIT", 0, compat, reasons, blockers)
 
     want_t = "BULLISH" if cand == "BUY" else "BEARISH"
@@ -251,13 +278,16 @@ def evaluate_momentum_rsi_macd(
     cand = "BUY" if m15_m.regime.regime == "TRENDING_BULLISH" else "SELL"
     want_t = "BULLISH" if cand == "BUY" else "BEARISH"
 
-    if (cand == "BUY" and m15.macd > m15.macd_signal and m15.macd_hist > 0) or (
-        cand == "SELL" and m15.macd < m15.macd_signal and m15.macd_hist < 0
+    if (cand == "BUY" and m15.macd > m15.macd_signal and m15.macd_hist > 0 and m15.macd_hist >= m15.macd_hist_prev) or (
+        cand == "SELL" and m15.macd < m15.macd_signal and m15.macd_hist < 0 and m15.macd_hist <= m15.macd_hist_prev
     ):
         score += 35
-        reasons.append("MACD M15 ekspansi searah momentum.")
+        reasons.append("MACD M15 ekspansi & berakselerasi searah momentum.")
     else:
-        blockers.append("MACD M15 belum menunjukkan ekspansi momentum.")
+        blockers.append("MACD M15 belum menunjukkan akselerasi momentum.")
+
+    if (cand == "BUY" and m15.candle_clv < 0.42) or (cand == "SELL" and m15.candle_clv > 0.58):
+        blockers.append(f"Kualitas penutupan candle lemah (CLV={m15.candle_clv:.2f} — ada penolakan ekor melawan arah).")
 
     if (cand == "BUY" and 50.0 <= m15.rsi <= cfg.rsi_buy_max) or (
         cand == "SELL" and cfg.rsi_sell_min <= m15.rsi <= 50.0
